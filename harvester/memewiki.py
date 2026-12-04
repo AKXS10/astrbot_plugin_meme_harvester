@@ -15,7 +15,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .constants import MEMEWIKI_MAX_MEANING, MEMEWIKI_MAX_TERM, MEMEWIKI_PLUGIN_NAME
 from .models import SyncResult
@@ -56,12 +56,20 @@ class MemewikiAdapter:
         data_dir: Path | str,
         *,
         logger: Any = None,
+        settings_getter: Callable[[], Any] | None = None,
     ) -> None:
         self.context = context
         self.storage = storage
         self.data_dir = Path(data_dir)
         self._logger = logger
+        self._settings_getter = settings_getter
         self._lock = asyncio.Lock()
+
+    def _sync_settings(self) -> tuple[bool, float]:
+        if self._settings_getter is None:
+            return True, 0.0
+        settings = self._settings_getter()
+        return bool(settings.memewiki_enabled), float(settings.memewiki_min_confidence)
 
     def _log(self, level: str, message: str) -> None:
         if self._logger is not None:
@@ -104,8 +112,11 @@ class MemewikiAdapter:
     # ------------------------------------------------------------------ 同步
 
     async def sync(self, limit: int = 200, *, dry_run: bool = False) -> SyncResult:
+        enabled, min_confidence = self._sync_settings()
+        if not enabled:
+            return SyncResult(mode="disabled", message="梗百科同步已关闭")
         probe = self.probe()
-        pending = await self.storage.pending_sync_memes(limit=limit)
+        pending = await self.storage.pending_sync_memes(limit=limit, min_confidence=min_confidence)
         result = SyncResult(scanned=len(pending), mode=probe.mode)
         if not pending:
             result.message = "没有待同步词条"
@@ -279,6 +290,9 @@ class MemewikiAdapter:
         return path
 
     async def status(self) -> dict[str, Any]:
+        enabled, min_confidence = self._sync_settings()
+        if not enabled:
+            return {"available": False, "mode": "disabled", "reason": "梗百科同步已关闭", "terms": 0, "pending": 0}
         probe = self.probe()
-        pending = await self.storage.pending_sync_memes(limit=500)
+        pending = await self.storage.pending_sync_memes(limit=500, min_confidence=min_confidence)
         return {**probe.to_dict(), "pending": len(pending)}

@@ -62,7 +62,7 @@ class TrackChoiceTests(unittest.IsolatedAsyncioTestCase):
                 return {"body": body}
 
         async def complete(system: str, user: str) -> str:
-            return "{}"
+            return '{"memes": []}'
 
         pipeline = VideoPipeline(
             Client(),  # type: ignore[arg-type]

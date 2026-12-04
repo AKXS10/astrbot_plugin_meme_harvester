@@ -87,10 +87,13 @@ class MemeExtractor:
             payload = parse_llm_json(raw)
             if payload is None:
                 outcome.dropped += 1
+                outcome.failed_chunks += 1
                 outcome.errors.append("模型输出不是合法 JSON")
                 continue
             items = payload.get("memes")
             if not isinstance(items, list):
+                outcome.failed_chunks += 1
+                outcome.errors.append("模型输出缺少 memes 数组")
                 continue
             outcome.raw_count += len(items)
             for item in items:

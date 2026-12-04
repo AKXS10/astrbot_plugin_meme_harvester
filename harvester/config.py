@@ -89,6 +89,7 @@ class Settings:
     web_max_bytes: int = 2_000_000
     web_min_chars: int = 200
     web_cookies: str = ""
+    web_cookie_hosts: str = ""
     max_source_chars: int = 60_000
 
     @classmethod
@@ -145,6 +146,7 @@ class Settings:
                 raw.get("web_max_bytes"), 2_000_000, minimum=50_000, maximum=20_000_000
             ),
             web_min_chars=_as_int(raw.get("web_min_chars"), 200, minimum=0, maximum=10_000),
+            web_cookie_hosts=str(raw.get("web_cookie_hosts") or "").strip(),
             web_cookies=str(raw.get("web_cookies") or "").strip(),
             max_source_chars=_as_int(
                 raw.get("max_source_chars"), 60_000, minimum=2_000, maximum=500_000

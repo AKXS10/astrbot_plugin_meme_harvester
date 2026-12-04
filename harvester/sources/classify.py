@@ -63,8 +63,12 @@ def classify_url(raw: str) -> SourceRoute:
     if bili.kind in ("video", "short", "season", "series"):
         return SourceRoute("bilibili", url, platform="bilibili")
 
-    if _host_matches(host, MEDIA_HOSTS) or path.endswith(MEDIA_EXTENSIONS):
+    if _host_matches(host, MEDIA_HOSTS):
+        if parsed.scheme != "https" or _host_matches(host, ("t.co", "t.cn")):
+            return SourceRoute("unsupported", url, reason="媒体平台仅支持已知站点的 HTTPS 链接")
         return SourceRoute("media", url, platform=_media_platform(host, path))
+    if path.endswith(MEDIA_EXTENSIONS):
+        return SourceRoute("unsupported", url, reason="不支持任意文件站点的媒体直链")
 
     if (
         _host_matches(host, WIKI_HOSTS)

@@ -59,6 +59,13 @@ def _ok(data: Any = None, **extra: Any) -> Any:
     return json_response(body)
 
 
+def _public_settings(settings: Any) -> dict[str, Any]:
+    values = asdict(settings)
+    values["web_cookies_configured"] = bool(values.get("web_cookies"))
+    values["web_cookies"] = ""
+    return values
+
+
 def _fail(code: str, message: str = "", status_code: int = 400) -> Any:
     hint = ""
     try:
@@ -158,16 +165,16 @@ class WebApi:
     async def status(self):
         p = self.plugin
         stats = await p.storage.stats()
-        probe = p.memewiki.probe()
+        memewiki = await p.memewiki.status()
         auth = await p.auth.status()
         tasks = await p.storage.list_tasks(limit=5)
         return _ok(
             {
                 "stats": stats,
                 "auth": auth,
-                "memewiki": probe.to_dict(),
+                "memewiki": memewiki,
                 "providers": p.llm.list_providers(),
-                "settings": asdict(p.settings()),
+                "settings": _public_settings(p.settings()),
                 "settings_warnings": p.settings().validate(),
                 "tasks": tasks,
                 "version": p.version,
@@ -255,14 +262,15 @@ class WebApi:
             return _fail(ErrorCode.BAD_URL.value, "暂不支持该链接类型")
         page = _to_int(body.get("page") or target.page, 1, 1, 9999)
         video_key = target.bvid or f"av{target.aid}"
-        existing = await self.plugin.storage.find_tasks_by_target(video_key, kind="video")
+        task_target = video_key if page == 1 else f"{video_key}_p{page}"
+        existing = await self.plugin.storage.find_tasks_by_target(task_target, kind="video")
         task_id = await self.plugin.queue.submit(
-            "video", video_key, {"page": page, "force": force}
+            "video", task_target, {"bvid": video_key, "page": page, "force": force}
         )
         return _ok(
             {
                 "task_id": task_id,
-                "target": video_key,
+                "target": task_target,
                 "kind": "video",
                 "replaced": bool(existing),
             }
@@ -441,9 +449,11 @@ class WebApi:
         body = await _body()
         review_id = _to_int(body.get("id"), 0, 0, 10**12)
         action = str(body.get("action") or "").strip()
-        if not review_id or action not in ("approve", "reject"):
+        if not review_id or str(body.get("id")) != str(review_id) or action not in ("approve", "reject"):
             return _fail("BAD_REQUEST", "参数不合法")
-        return _ok({"resolved": await self.plugin.storage.resolve_review(review_id, action)})
+        if not await self.plugin.storage.resolve_review(review_id, action):
+            return _fail("CONFLICT", "审核项不存在、已处理或词条无法采纳，请刷新确认", 409)
+        return _ok({"resolved": True})
 
     # -------------------------------------------------------------- 黑话
 
@@ -483,18 +493,25 @@ class WebApi:
 
     @_api
     async def settings(self):
-        return _ok(asdict(self.plugin.settings()))
+        return _ok(_public_settings(self.plugin.settings()))
 
     @_api
     async def settings_save(self):
         body = await _body()
         allowed = {f.name for f in fields(self.plugin.settings())}
         changes: dict[str, Any] = {}
+        clear_web_cookies = _as_bool(body.get("clear_web_cookies"), False)
+        if clear_web_cookies:
+            changes["web_cookies"] = ""
         for key, value in body.items():
             if key not in allowed:
                 continue
+            if key == "web_cookies":
+                if not clear_web_cookies and str(value or "").strip():
+                    changes[key] = str(value).strip()
+                continue
             if key in _BOOL_KEYS:
-                changes[key] = bool(value)
+                changes[key] = _as_bool(value, getattr(self.plugin.settings(), key))
             elif key in _INT_KEYS:
                 try:
                     changes[key] = int(value)
@@ -512,7 +529,7 @@ class WebApi:
         await self.plugin.storage.set_settings(changes)
         await self.plugin.reload_settings()
         settings = self.plugin.settings()
-        return _ok({"settings": asdict(settings), "warnings": settings.validate()})
+        return _ok({"settings": _public_settings(settings), "warnings": settings.validate()})
 
     @_api
     async def providers(self):

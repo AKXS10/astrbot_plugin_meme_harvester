@@ -5,12 +5,12 @@ desc: |
   把「最新在用的梗」变成 Bot 能用的知识。
   - 单条视频：B 站贴链接即可解析 CC / AI 字幕；其它平台交给 yt-dlp，有字幕用字幕，没字幕可本地 Whisper 转写
   - 网页抓取：萌娘百科 / MediaWiki 走 API，普通网页提取正文，统一抽取词条
-  - 合集解析：按 B 站合集 / 系列批量入队，限速爬取，断点续跑
+  - 合集解析：按 B 站合集 / 系列批量入队，限速爬取；重新提交时跳过已完成条目
   - 本地词库：SQLite 存储，支持检索、审核、去重与置信度
   - 梗百科兼容：进程内写入 astrbot_plugin_memewiki 的自定义黑话（只增不改，冲突进审核队列）
   - WebUI：解析链接、管理词条、维护群黑话、扫码或粘贴 Cookie 登录、查看同步日志
   - 群黑话：按群隔离，命中优先于公共词库
-version: 0.3.0
+version: 0.3.1
 author: meme-harvester
 repo: https://github.com/AKXS10/astrbot_plugin_meme_harvester
 astrbot_version: ">=4.13,<5"

@@ -45,6 +45,14 @@ def parse_target(text: str) -> ParsedTarget:
     if not raw:
         return ParsedTarget(kind="unsupported", raw=raw, reason="空链接")
 
+    url = raw if raw.lower().startswith(("http://", "https://")) else "https://" + raw
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ParsedTarget(kind="unsupported", raw=url, reason="链接格式错误")
+    if parsed.username is not None or parsed.password is not None:
+        return ParsedTarget(kind="unsupported", raw=url, reason="链接不能包含用户名或密码")
+
     # 纯 BV / av 号
     bv = _BV_RE.search(raw)
     if bv and "://" not in raw:
@@ -53,19 +61,12 @@ def parse_target(text: str) -> ParsedTarget:
     if av and "://" not in raw:
         return ParsedTarget(kind="video", raw=raw, aid=int(av.group(1)))
 
-    if not raw.lower().startswith(("http://", "https://")):
-        raw = "https://" + raw
-
-    try:
-        parsed = urlparse(raw)
-    except ValueError:
-        return ParsedTarget(kind="unsupported", raw=raw, reason="链接格式错误")
-
-    host = parsed.netloc.split(":")[0]
+    raw = url
+    host = parsed.hostname or ""
     if not _host_allowed(host):
         return ParsedTarget(kind="unsupported", raw=raw, reason="不是 B 站域名")
 
-    if host.endswith("b23.tv") or host.endswith("bili2233.cn"):
+    if host.endswith(("b23.tv", "bili2233.cn")):
         return ParsedTarget(kind="short", raw=raw)
 
     query = parse_qs(parsed.query)

@@ -11,6 +11,20 @@ INJECT_HEADER = "【本群黑话与梗库参考】"
 _MAX_ITEM_CHARS = 110
 
 
+def scope_for_event(event: Any) -> str:
+    try:
+        group_id = event.get_group_id()
+    except Exception:
+        group_id = None
+    if group_id:
+        return f"group:{group_id}"
+    try:
+        sender_id = event.get_sender_id()
+    except Exception:
+        return ""
+    return f"private:{sender_id}" if sender_id else ""
+
+
 class MemeSearch:
     def __init__(self, storage: Storage, settings_getter: Callable[[], Any]) -> None:
         self.storage = storage
@@ -93,9 +107,9 @@ class MemeSearch:
                 row = slangs[0]
                 return f"{row.get('term')}：{row.get('definition') or ''}"
         meme = await self.storage.find_meme(term)
-        if meme is None:
-            hits = await self.storage.list_memes(term, limit=3)
-            meme = hits[0] if hits else None
+        if meme is None or meme.get("status") != "published":
+            hits = await self.storage.list_memes(term, status="published", limit=3)
+            meme = next((hit for hit in hits if hit.get("status") == "published"), None)
         if meme is None:
             return ""
         parts = [f"{meme['term']}：{meme.get('definition') or ''}"]

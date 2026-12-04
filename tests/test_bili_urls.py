@@ -25,6 +25,18 @@ class UrlTests(unittest.TestCase):
     def test_short_link(self) -> None:
         self.assertEqual(parse_target("https://b23.tv/abcdEF").kind, "short")
 
+    def test_short_link_uses_normalized_hostname(self) -> None:
+        self.assertEqual(parse_target("https://B23.TV:443/abcdEF").kind, "short")
+
+    def test_reject_url_userinfo(self) -> None:
+        for url in (
+            "https://user@b23.tv/abcdEF",
+            "https://@bili2233.cn/abcdEF",
+            "user@b23.tv/BV1xx411c7mD",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(parse_target(url).kind, "unsupported")
+
     def test_season_link(self) -> None:
         target = parse_target("https://space.bilibili.com/123456/channel/collectiondetail?sid=789")
         self.assertEqual(target.kind, "season")

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from harvester.config import Settings
 from harvester.memewiki import MODE_EXPORT, MODE_INPROCESS, MODE_UNAVAILABLE, MemewikiAdapter
 from harvester.models import MemeCandidate
 from harvester.storage import Storage
@@ -56,15 +57,22 @@ class MemewikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.storage = Storage(self.data_dir / "harvester.db")
         await self.storage.open()
         self.plugin = FakePlugin()
-        self.adapter = MemewikiAdapter(FakeContext(self.plugin), self.storage, self.data_dir)
+        self.settings = Settings(memewiki_enabled=True, memewiki_min_confidence=0.6)
+        self.adapter = MemewikiAdapter(
+            FakeContext(self.plugin), self.storage, self.data_dir,
+            settings_getter=lambda: self.settings,
+        )
 
     async def asyncTearDown(self) -> None:
         await self.storage.close()
         self._tmp.cleanup()
 
-    async def _seed(self, term: str, definition: str = "一条释义", status: str = "published") -> int:
+    async def _seed(
+        self, term: str, definition: str = "一条释义", status: str = "published",
+        confidence: float = 0.95,
+    ) -> int:
         result = await self.storage.upsert_meme(
-            MemeCandidate(term=term, definition=definition, confidence=0.95),
+            MemeCandidate(term=term, definition=definition, confidence=confidence),
             origin="BV test",
             default_status=status,
             min_confidence=0.0,
@@ -106,6 +114,25 @@ class MemewikiAdapterTests(unittest.IsolatedAsyncioTestCase):
         old_row = await self.storage.get_meme(old_id)
         self.assertEqual(new_row["sync_state"], "synced")
         self.assertEqual(old_row["sync_state"], "existed")
+
+    async def test_disabled_sync_keeps_pending_terms(self) -> None:
+        meme_id = await self._seed("关闭时不发")
+        self.settings.memewiki_enabled = False
+        result = await self.adapter.sync()
+        self.assertEqual(result.mode, "disabled")
+        self.assertEqual(result.synced, 0)
+        self.assertNotIn("关闭时不发", self.plugin._user_terms)
+        self.assertEqual((await self.storage.get_meme(meme_id))["sync_state"], "pending")
+
+    async def test_sync_respects_minimum_confidence(self) -> None:
+        low_id = await self._seed("低置信梗", confidence=0.4)
+        await self._seed("高置信梗", confidence=0.8)
+        result = await self.adapter.sync()
+        self.assertEqual(result.synced, 1)
+        self.assertIn("高置信梗", self.plugin._user_terms)
+        self.assertNotIn("低置信梗", self.plugin._user_terms)
+        self.assertEqual((await self.storage.get_meme(low_id))["sync_state"], "pending")
+        self.assertEqual((await self.adapter.status())["pending"], 0)
 
     async def test_sync_skips_long_term(self) -> None:
         long_term = "这是一个超过十六个字长度的梗名称啊"

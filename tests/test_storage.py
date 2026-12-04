@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -59,6 +60,15 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["videos"], 2)
         self.assertIsNotNone(await self.storage.get_video("BV1xx411c7mD_p2"))
 
+    async def test_reprocessing_reopens_completed_video(self) -> None:
+        info = make_video()
+        await self.storage.upsert_video(info, "done")
+        info.cid += 1
+        await self.storage.upsert_video(info, "pending")
+        row = await self.storage.get_video(info.video_key)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["cid"], info.cid)
+
     async def test_transcript_dedupe(self) -> None:
         video_id = await self.storage.upsert_video(make_video())
         segments = [Segment(0, 0, 1000, "这是第一个梗"), Segment(1, 1000, 2000, "第二个")]
@@ -83,6 +93,11 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         purged = await self.storage.purge_raw_transcripts(days=30)
         self.assertEqual(purged, 1)
         self.assertIsNone(await self.storage.get_transcript(video_id))
+        restored = await self.storage.add_transcript(
+            video_id, "ai-zh", "ai", [Segment(0, 0, 1, "x")], "h"
+        )
+        self.assertTrue(restored)
+        self.assertIsNotNone(await self.storage.get_transcript(video_id))
 
     async def test_upsert_meme_created_once(self) -> None:
         result = await self.storage.upsert_meme(
@@ -195,6 +210,46 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
             await self.storage.update_meme(result.meme_id, status="bogus")
         meme = await self.storage.get_meme(result.meme_id)
         self.assertEqual(meme["status"], "published")
+
+    async def test_review_applies_incoming_only_once(self) -> None:
+        meme = await self.storage.upsert_meme(MemeCandidate(term="词条", definition="原义"))
+        payload = {"meme_id": meme.meme_id, "incoming": {"definition": "新义", "usage": "例句"}}
+        rid = await self.storage.add_review("conflict", payload)
+        item, = await self.storage.list_reviews()
+        self.assertEqual(item["payload"]["existing_definition"], "原义")
+        self.assertEqual(item["payload"]["incoming"]["definition"], "新义")
+        before = await self.storage.get_meme(meme.meme_id)
+        self.assertTrue(await self.storage.resolve_review(rid, "reject"))
+        self.assertEqual(await self.storage.get_meme(meme.meme_id), before)
+        rid = await self.storage.add_review("conflict", payload)
+        self.assertTrue(await self.storage.resolve_review(rid, "approve"))
+        self.assertFalse(await self.storage.resolve_review(rid, "approve"))
+        after = await self.storage.get_meme(meme.meme_id)
+        self.assertEqual((after["definition"], after["usage"]), ("新义", "例句"))
+
+    async def test_review_rollback_and_legacy_candidate(self) -> None:
+        meme = await self.storage.upsert_meme(MemeCandidate(term="词条", definition="原义"))
+        rid = await self.storage.add_review(
+            "conflict", {"meme_id": meme.meme_id, "candidate": {"definition": "新义"}}
+        )
+        with self.storage._conn() as conn:
+            conn.execute(
+                "CREATE TRIGGER refuse_review BEFORE UPDATE ON review_queue "
+                "BEGIN SELECT RAISE(ABORT, 'failed'); END"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.storage.resolve_review(rid, "approve")
+        self.assertEqual((await self.storage.get_meme(meme.meme_id))["definition"], "原义")
+        self.assertEqual(await self.storage.count_reviews(), 1)
+        with self.storage._conn() as conn:
+            conn.execute("DROP TRIGGER refuse_review")
+        self.assertTrue(await self.storage.resolve_review(rid, "approve"))
+        self.assertEqual((await self.storage.get_meme(meme.meme_id))["definition"], "新义")
+
+    async def test_missing_review_target_stays_pending(self) -> None:
+        rid = await self.storage.add_review("conflict", {"meme_id": 99, "definition": "新义"})
+        self.assertFalse(await self.storage.resolve_review(rid, "approve"))
+        self.assertEqual(await self.storage.count_reviews(), 1)
 
     async def test_review_dedupe(self) -> None:
         first = await self.storage.add_review("conflict", {"term": "x"}, "冲突", dedupe_key="k1")

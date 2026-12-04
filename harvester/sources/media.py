@@ -10,13 +10,18 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from ..bili.client import BiliError
 from ..bili.http import AiohttpTransport
-from ..constants import DEFAULT_UA, ErrorCode
+from ..constants import DEFAULT_UA, MEDIA_HOSTS, ErrorCode
 from ..models import Segment
 from .asr import Transcriber
 from .vtt import parse_subtitle_text
+from .webpage import SSRFGuard
+
+# yt-dlp 使用自己的网络栈，只开放已知平台，排除通用短链。
+_PLATFORM_HOSTS = set(MEDIA_HOSTS) - {"t.co", "t.cn"}
 
 _LANG_PRIORITY = (
     "zh-Hans",
@@ -32,7 +37,7 @@ _LANG_PRIORITY = (
     "de",
     "es",
 )
-_SUB_EXTS = ("vtt", "srt", "ass", "json3")
+_SUB_EXTS = ("vtt", "srt", "json3")
 _AUDIO_EXTS = (".m4a", ".webm", ".mp3", ".ogg", ".opus", ".wav", ".mp4", ".mkv", ".flv")
 _PLATFORM_MAP = {
     "youtube": "youtube",
@@ -91,6 +96,7 @@ class MediaResolver:
         transcriber: Transcriber | None = None,
         logger: Any = None,
     ) -> None:
+        self.guard = SSRFGuard()
         self.transport = transport or AiohttpTransport()
         self._settings = settings_getter or (lambda: None)
         self.transcriber = transcriber or Transcriber(settings_getter, logger=logger)
@@ -173,9 +179,21 @@ class MediaResolver:
             notes=notes,
         )
 
+    async def _check_platform(self, url: str) -> None:
+        await self.guard.check(url)
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if (
+            parsed.scheme != "https"
+            or not re.fullmatch(r"[A-Za-z0-9.-]+(?::443)?", parsed.netloc)
+            or not any(host == d or host.endswith("." + d) for d in _PLATFORM_HOSTS)
+        ):
+            raise BiliError(ErrorCode.MEDIA_UNSUPPORTED, "仅支持已知媒体平台的 HTTPS 链接")
+
     async def probe(self, url: str) -> MediaProbe:
         if not self._opt("media_enabled", True):
             raise BiliError(ErrorCode.MEDIA_UNSUPPORTED, "媒体解析已在设置中关闭")
+        await self._check_platform(url)
         try:
             info = await asyncio.to_thread(self._probe_sync, url)
         except ImportError as exc:
@@ -221,6 +239,7 @@ class MediaResolver:
         )
 
     async def _download_text(self, url: str) -> str:
+        await self.guard.check(url)
         timeout = float(self._opt("download_timeout", 600) or 600)
         try:
             resp = await asyncio.wait_for(
@@ -233,6 +252,7 @@ class MediaResolver:
         return resp.text
 
     async def _download_audio(self, url: str, tmp: Path) -> Path:
+        await self._check_platform(url)
         try:
             path = await asyncio.to_thread(self._download_sync, url, tmp)
         except ImportError as exc:
@@ -252,6 +272,7 @@ class MediaResolver:
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "allowed_extractors": ["default", "-generic"],
             "noprogress": True,
             "socket_timeout": 30,
         }
@@ -321,7 +342,7 @@ def _pick_entry(entries: Any) -> tuple[str, str] | None:
         for e in entries
         if isinstance(e, dict) and e.get("url") and str(e.get("ext") or "").lower() in _SUB_EXTS
     ]
-    for preferred in ("vtt", "srt", "json3", "ass"):
+    for preferred in _SUB_EXTS:
         for entry in usable:
             if str(entry.get("ext") or "").lower() == preferred:
                 return str(entry["url"]), preferred

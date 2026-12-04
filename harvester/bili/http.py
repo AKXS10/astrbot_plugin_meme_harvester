@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field
+from functools import partialmethod
 from typing import Any
+
+from ..constants import ErrorCode
 
 _CHARSET_RE = re.compile(r"charset=([\w-]+)", re.IGNORECASE)
 _META_CHARSET_RE = re.compile(
@@ -43,6 +47,11 @@ def decode_body(raw: bytes, headers: dict[str, str] | None = None) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (not ip.is_global or ip.is_reserved or ip.is_multicast
+            or getattr(ip, "is_site_local", False))
+
+
 class AiohttpTransport:
     """基于 aiohttp 的真实传输。Cookie 由上层显式管理，不依赖会话罐。"""
 
@@ -56,7 +65,20 @@ class AiohttpTransport:
             return self._session
         import aiohttp  # 延迟导入，纯逻辑测试不需要
 
+        from .client import BiliError
+
+        # 检查连接器实际使用的地址，包括字面 IP、缓存和重定向后的 DNS 结果。
+        class PublicConnector(aiohttp.TCPConnector):
+            async def _resolve_host(self, host, port, traces=None):
+                addresses = await super()._resolve_host(host, port, traces=traces)
+                for address in addresses:
+                    if blocked_ip(ipaddress.ip_address(address["host"])):
+                        raise BiliError(ErrorCode.SSRF_BLOCKED, "不允许连接内网地址")
+                return addresses
+
         self._session = aiohttp.ClientSession(
+            connector=PublicConnector(),
+            cookie_jar=aiohttp.DummyCookieJar(),
             timeout=aiohttp.ClientTimeout(total=self._timeout),
             trust_env=False,
         )
@@ -69,11 +91,13 @@ class AiohttpTransport:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         max_bytes: int | None = None,
+        allow_redirects: bool = True,
     ) -> HttpResponse:
         import asyncio
 
         session = self._ensure_session()
-        async with session.get(url, params=params, headers=headers, allow_redirects=True) as resp:
+        follow = allow_redirects and not any(k.lower() == "cookie" for k in headers or {})
+        async with session.get(url, params=params, headers=headers, allow_redirects=follow) as resp:
             raw_headers = {k.lower(): v for k, v in resp.headers.items()}
             set_cookies = list(resp.headers.getall("Set-Cookie", []))
             truncated = False
@@ -102,6 +126,8 @@ class AiohttpTransport:
                 truncated=truncated,
             )
 
+    get_once = partialmethod(get, allow_redirects=False)
+
     async def get_bytes(
         self,
         url: str,
@@ -113,7 +139,8 @@ class AiohttpTransport:
         import asyncio
 
         session = self._ensure_session()
-        async with session.get(url, headers=headers, allow_redirects=True) as resp:
+        follow = not any(k.lower() == "cookie" for k in headers or {})
+        async with session.get(url, headers=headers, allow_redirects=follow) as resp:
             raw_headers = {k.lower(): v for k, v in resp.headers.items()}
             buffer = bytearray()
             truncated = False

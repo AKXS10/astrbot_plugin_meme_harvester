@@ -48,9 +48,22 @@ class TextTests(unittest.TestCase):
         chunks = split_chunks(segments, chunk_chars=500, max_chunks=10, overlap_ms=120_000)
         self.assertGreater(len(chunks), 1)
         for chunk in chunks:
-            self.assertLessEqual(sum(len(s.text) for s in chunk), 500 + 100)
+            self.assertLessEqual(sum(len(s.text) for s in chunk), 500)
         total_unique = {id(seg) for chunk in chunks for seg in chunk}
         self.assertEqual(len(total_unique), 20)
+
+    def test_split_chunks_leaves_room_for_next_segment(self) -> None:
+        first = Segment(0, 1000, 2000, "甲" * 100)
+        second = Segment(1, 2000, 3000, "乙" * 450)
+        self.assertEqual(split_chunks([first, second], chunk_chars=500), [[first], [second]])
+
+    def test_split_chunks_splits_oversize_segment(self) -> None:
+        original = Segment(0, 1000, 2000, "甲" * 10 + "乙" * 10 + "末尾")
+        chunks = split_chunks([original], chunk_chars=10)
+        self.assertEqual(
+            chunks,
+            [[Segment(0, 1000, 2000, text)] for text in ("甲" * 10, "乙" * 10, "末尾")],
+        )
 
     def test_split_chunks_handles_empty(self) -> None:
         self.assertEqual(split_chunks([]), [])

@@ -22,6 +22,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Install test dependencies
+        run: python -m pip install --disable-pip-version-check aiohttp PyYAML
+
       - name: Byte-compile
         run: python -m compileall -q main.py harvester
 
@@ -31,12 +34,7 @@ jobs:
           import json, pathlib
           json.loads(pathlib.Path("_conf_schema.json").read_text(encoding="utf-8"))
 
-          try:
-              import yaml
-          except ImportError:
-              print("PyYAML not installed, skip metadata.yaml validation")
-              raise SystemExit(0)
-
+          import yaml
           meta = yaml.safe_load(pathlib.Path("metadata.yaml").read_text(encoding="utf-8"))
           assert meta.get("name") == "astrbot_plugin_meme_harvester", meta
           assert meta.get("version"), meta
@@ -44,7 +42,6 @@ jobs:
           PY
 
       - name: Run unit tests
-        # 没有 AstrBot 运行时，依赖 astrbot 的 api / 插件装配用例会自动 skip
         run: python -m unittest discover -s tests -t . -v
 
   package:

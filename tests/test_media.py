@@ -41,6 +41,9 @@ class FakeTranscriber:
 class ProbeMedia(MediaResolver):
     def __init__(self, info: dict, settings: Settings | None = None) -> None:
         super().__init__(settings_getter=lambda: settings or Settings())
+        from harvester.sources.webpage import SSRFGuard
+
+        self.guard = SSRFGuard(lambda _: ["8.8.8.8"])
         self.info = info
 
     def _probe_sync(self, url: str) -> dict:

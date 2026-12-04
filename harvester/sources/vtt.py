@@ -123,8 +123,9 @@ def _parse_generic(content: str) -> list[Segment]:
 
 
 def _parse_blocks(content: str) -> list[Segment]:
+    content = (content or "").replace("\r\n", "\n").strip()
     raw: list[tuple[int, int, str]] = []
-    for block in _BLOCK_SPLIT.split((content or "").strip()):
+    for block in _BLOCK_SPLIT.split(content):
         lines = [line for line in block.split("\n") if line.strip()]
         if not lines:
             continue

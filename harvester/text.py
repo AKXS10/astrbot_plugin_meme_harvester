@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from dataclasses import replace
 
 from .models import Segment
 
@@ -52,6 +54,17 @@ def segments_to_lines(segments: list[Segment]) -> str:
     return "\n".join(f"{seg.start_ms}|{seg.text}" for seg in segments if seg.text)
 
 
+def _split_oversize_segments(segments: list[Segment], limit: int) -> Iterator[Segment]:
+    for seg in segments:
+        if not seg.text:
+            continue
+        if len(seg.text) <= limit:
+            yield seg
+            continue
+        for start in range(0, len(seg.text), limit):
+            yield replace(seg, text=seg.text[start : start + limit])
+
+
 def split_chunks(
     segments: list[Segment],
     chunk_chars: int = 6000,
@@ -62,28 +75,29 @@ def split_chunks(
 
     返回的块数不超过 max_chunks；超出部分由调用方标记 TRUNCATED。
     """
-    usable = [s for s in segments if s.text]
-    if not usable:
-        return []
-    limit = max(200, int(chunk_chars))
+    limit = max(1, int(chunk_chars))
+    chunk_count_limit = max(1, int(max_chunks))
     # 重叠窗口最多占单块字数的四分之一，避免尾块把下一块撑爆
     overlap_chars = max(0, min(limit // 4, 1200))
     chunks: list[list[Segment]] = []
     current: list[Segment] = []
     size = 0
 
-    for seg in usable:
+    for seg in _split_oversize_segments(segments, limit):
         seg_len = len(seg.text)
         if current and size + seg_len > limit:
             chunks.append(current)
+            if len(chunks) >= chunk_count_limit:
+                return chunks
             # 从尾部倒序取重叠片段：既要在时间窗内，也不能超过字数预算
             tail: list[Segment] = []
             tail_size = 0
+            tail_limit = min(overlap_chars, limit - seg_len)
             cutoff = seg.start_ms - overlap_ms
             for prev in reversed(current):
                 if prev.start_ms < cutoff:
                     break
-                if tail_size + len(prev.text) > overlap_chars:
+                if tail_size + len(prev.text) > tail_limit:
                     break
                 tail.insert(0, prev)
                 tail_size += len(prev.text)
@@ -94,7 +108,7 @@ def split_chunks(
 
     if current:
         chunks.append(current)
-    return chunks[: max(1, int(max_chunks))]
+    return chunks
 
 
 def truncate(text: str, limit: int) -> str:

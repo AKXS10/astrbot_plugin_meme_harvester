@@ -439,7 +439,7 @@
       cards.innerHTML = "";
       cards.appendChild(statCard("词条", stats.memes || 0, "published + draft"));
       cards.appendChild(statCard("视频/网页", stats.videos || 0));
-      cards.appendChild(statCard("待审核", stats.reviews || 0, "冲突与低置信"));
+      cards.appendChild(statCard("待审核", stats.reviews || 0, "新词条与释义冲突"));
       cards.appendChild(statCard("群黑话", stats.slangs || 0));
       cards.appendChild(statCard("字幕", stats.transcripts || 0, stats.fts ? "FTS5 已启用" : "LIKE 降级"));
       $("review-badge").hidden = !(stats.reviews > 0);
@@ -640,7 +640,8 @@
 
   $("btn-parse").addEventListener("click", async () => {
     const url = $("parse-url").value.trim();
-    const page = Math.max(1, parseInt($("parse-page").value, 10) || 1);
+    const pageText = $("parse-page").value.trim();
+    const page = pageText ? Math.max(1, parseInt(pageText, 10) || 1) : null;
     if (!url) {
       toast("请输入视频链接或 BV 号", "error");
       return;
@@ -648,11 +649,12 @@
     const btn = $("btn-parse");
     btn.disabled = true;
     try {
-      const data = await call("POST", "parse", {
+      const payload = {
         url,
-        page,
         force: $("parse-force").checked,
-      });
+      };
+      if (page !== null) payload.page = page;
+      const data = await call("POST", "parse", payload);
       toast("已加入队列：" + (data.target || url) + (data.replaced ? "（已清除同一链接的旧进度）" : ""), "ok");
       if (currentTab !== "parse") switchTab("parse");
       await refreshVisibleTasks();
@@ -910,8 +912,9 @@
           el("div", "review-reason", (review.kind || "冲突") + " · " + (review.reason || ""))
         );
         const payload = review.payload || {};
-        const term = payload.term || (payload.candidate && payload.candidate.term) || "";
-        const def = payload.definition || (payload.candidate && payload.candidate.definition) || "";
+        const candidate = payload.incoming || payload.candidate || payload;
+        const term = payload.term || candidate.term || "";
+        const def = candidate.definition || "";
         const old = payload.existing_definition || payload.old_definition || "";
         card.appendChild(el("div", "review-term", term));
         if (def) card.appendChild(el("div", "review-def", "新：" + def));
@@ -1057,7 +1060,8 @@
     web_timeout: { label: "网页抓取超时（秒）", type: "int" },
     web_max_bytes: { label: "网页最大字节数", type: "int" },
     web_min_chars: { label: "正文最少字数", type: "int" },
-    web_cookies: { label: "网页抓取 Cookie", type: "str", hint: "可选；萌娘百科等站点 403 时填写" },
+    web_cookie_hosts: { label: "允许发送 Cookie 的主机名", type: "str", hint: "如 zh.moegirl.org.cn，英文逗号分隔。仅 HTTPS 默认端口精确匹配，留空不发送" },
+    web_cookies: { label: "网页抓取 Cookie", type: "secret", hint: "留空保留已保存的值；填写新值可替换" },
     max_source_chars: { label: "文本源最大字数", type: "int" },
   };
 
@@ -1072,7 +1076,7 @@
     },
     {
       title: "网页抓取",
-      keys: ["web_enabled", "web_timeout", "web_max_bytes", "web_min_chars", "web_cookies"],
+      keys: ["web_enabled", "web_timeout", "web_max_bytes", "web_min_chars", "web_cookie_hosts", "web_cookies"],
     },
     {
       title: "B 站采集与队列",
@@ -1109,6 +1113,11 @@
       input.type = "number";
       input.step = meta.type === "int" ? "1" : "0.1";
       input.value = value;
+    } else if (meta.type === "secret") {
+      input = el("input");
+      input.type = "password";
+      input.value = "";
+      input.placeholder = meta.configured ? "已配置（留空不更改）" : "未配置";
     } else {
       input = el("input");
       input.type = "text";
@@ -1117,6 +1126,15 @@
     input.dataset.key = key;
     input.dataset.type = meta.type;
     row.appendChild(input);
+    if (meta.type === "secret") {
+      const clear = el("input");
+      clear.type = "checkbox";
+      clear.dataset.clearWebCookies = "1";
+      const clearLabel = el("label", "muted small", "清除已保存的网页 Cookie");
+      clearLabel.prepend(clear);
+      row.appendChild(clearLabel);
+      input.addEventListener("input", () => { clear.checked = false; });
+    }
     if (meta.hint) row.appendChild(el("div", "muted small", meta.hint));
     return row;
   }
@@ -1130,6 +1148,8 @@
         call("GET", "settings", {}),
         call("GET", "providers", {}).catch(() => []),
       ]);
+      SETTING_META.web_cookies.configured = !!settings.web_cookies_configured;
+      delete settings.web_cookies_configured;
       form.innerHTML = "";
       const used = new Set();
       SETTING_GROUPS.forEach((group) => {
@@ -1169,6 +1189,7 @@
       else if (type === "float") payload[key] = parseFloat(input.value) || 0;
       else payload[key] = input.value;
     });
+    payload.clear_web_cookies = !!document.querySelector("#settings-form [data-clear-web-cookies]:checked");
     const btn = $("btn-settings-save");
     btn.disabled = true;
     try {
@@ -1180,6 +1201,7 @@
         toast("设置已保存", "ok");
         renderWarnings([]);
       }
+      await loadSettings();
     } catch (err) {
       /* toast 已提示 */
     } finally {

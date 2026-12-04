@@ -12,10 +12,10 @@ import socket
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
 from ..bili.client import BiliError
-from ..bili.http import AiohttpTransport, HttpResponse
+from ..bili.http import AiohttpTransport, HttpResponse, blocked_ip
 from ..constants import DEFAULT_UA, WIKI_HOSTS, ErrorCode
 from ..models import Segment
 
@@ -101,6 +101,8 @@ class SSRFGuard:
         parsed = urlparse(url or "")
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise BiliError(ErrorCode.BAD_URL, "仅支持 http/https 链接")
+        if parsed.username is not None or any(c in parsed.netloc for c in ("%", "\\")):
+            raise BiliError(ErrorCode.BAD_URL, "无效的链接地址")
         host = (parsed.hostname or "").strip().lower().rstrip(".")
         if not host:
             raise BiliError(ErrorCode.BAD_URL, "链接缺少域名")
@@ -112,7 +114,7 @@ class SSRFGuard:
         except ValueError:
             literal = None
         if literal is not None:
-            if _blocked_ip(literal):
+            if blocked_ip(literal):
                 raise BiliError(ErrorCode.SSRF_BLOCKED, "不允许访问内网地址")
             return
 
@@ -125,30 +127,15 @@ class SSRFGuard:
         for address in addresses:
             try:
                 ip = ipaddress.ip_address(address)
-            except ValueError:
-                continue
-            if _blocked_ip(ip):
+            except ValueError as exc:
+                raise BiliError(ErrorCode.SSRF_BLOCKED, "无效的解析地址") from exc
+            if blocked_ip(ip):
                 raise BiliError(ErrorCode.SSRF_BLOCKED, f"域名解析到内网地址（{address}）")
 
 
 def _resolve_host(host: str) -> list[str]:
     infos = socket.getaddrinfo(host, None)
     return [info[4][0] for info in infos]
-
-
-def _blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    ):
-        return True
-    if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
-        return True
-    return False
 
 
 class _ReadableParser(HTMLParser):
@@ -271,8 +258,6 @@ def text_to_segments(blocks: list[str], max_chars: int = 280, min_chars: int = 1
         if not block or len(block) < min_chars:
             continue
         for piece in _split_long(block, max_chars):
-            if len(piece) < min_chars:
-                continue
             segments.append(
                 Segment(index=len(segments), start_ms=0, end_ms=0, text=piece)
             )
@@ -280,6 +265,7 @@ def text_to_segments(blocks: list[str], max_chars: int = 280, min_chars: int = 1
 
 
 def _split_long(text: str, limit: int) -> list[str]:
+    limit = max(1, limit)
     if len(text) <= limit:
         return [text]
     pieces: list[str] = []
@@ -294,7 +280,11 @@ def _split_long(text: str, limit: int) -> list[str]:
             buffer += sentence
     if buffer:
         pieces.append(buffer)
-    return pieces
+    return [
+        piece[start : start + limit]
+        for piece in pieces
+        for start in range(0, len(piece), limit)
+    ]
 
 
 def looks_like_wiki(url: str) -> bool:
@@ -351,7 +341,8 @@ class WebPageResolver:
         return getattr(settings, name, default) if settings is not None else default
 
     async def fetch(self, url: str) -> PageDocument:
-        await self.guard.check(url)
+        if not self._opt("web_enabled", True):
+            raise BiliError(ErrorCode.WEB_FETCH_FAILED, "网页解析已在设置中关闭")
         platform = "wiki" if looks_like_wiki(url) else "web"
         doc: PageDocument | None = None
         if platform == "wiki":
@@ -376,13 +367,35 @@ class WebPageResolver:
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
         }
         cookies = str(self._opt("web_cookies", "") or "")
-        if cookies:
+        hosts = {h.strip().lower() for h in self._opt("web_cookie_hosts", "").split(",")}
+        origin = urlparse(url)
+        if (
+            cookies and origin.scheme == "https"
+            and re.fullmatch(r"[A-Za-z0-9.-]+(?::443)?", origin.netloc)
+            and origin.hostname in hosts
+        ):
             headers["Cookie"] = cookies
+
+        async def follow(target: str) -> HttpResponse:
+            get = getattr(self.transport, "get_once", self.transport.get)
+            for _ in range(10):
+                await self.guard.check(target)
+                if not self._opt("web_enabled", True):
+                    raise BiliError(ErrorCode.WEB_FETCH_FAILED, "网页解析已在设置中关闭")
+                response = await get(target, headers=headers.copy(), max_bytes=max_bytes)
+                if response.status not in (301, 302, 303, 307, 308):
+                    return response
+                location = response.headers.get("location") or response.headers.get("Location")
+                if not location:
+                    raise BiliError(ErrorCode.WEB_FETCH_FAILED, "网页重定向缺少地址")
+                target = urljoin(target, location)
+                parsed = urlparse(target)
+                if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
+                    headers.pop("Cookie", None)
+            raise BiliError(ErrorCode.WEB_FETCH_FAILED, "网页重定向次数过多")
+
         try:
-            return await asyncio.wait_for(
-                self.transport.get(url, headers=headers, max_bytes=max_bytes),
-                timeout=timeout,
-            )
+            return await asyncio.wait_for(follow(url), timeout=timeout)
         except asyncio.TimeoutError as exc:
             raise BiliError(ErrorCode.WEB_FETCH_FAILED, "抓取超时") from exc
         except BiliError:
@@ -409,7 +422,9 @@ class WebPageResolver:
             api = f"{origin}{api_path}?{urlencode(params)}"
             try:
                 resp = await self._get(api, accept="application/json")
-            except BiliError:
+            except BiliError as exc:
+                if exc.code in (ErrorCode.BAD_URL, ErrorCode.SSRF_BLOCKED):
+                    raise
                 continue
             if resp.status != 200:
                 continue
@@ -436,7 +451,7 @@ class WebPageResolver:
                 url=url,
                 title=page_title,
                 text=text,
-                segments=text_to_segments(blocks),
+                segments=text_to_segments(text.split("\n\n")),
                 provider="wiki",
                 via=api_path.lstrip("/"),
             )
@@ -463,7 +478,7 @@ class WebPageResolver:
             url=url,
             title=title or url,
             text=text,
-            segments=text_to_segments(blocks),
+            segments=text_to_segments(text.split("\n\n")),
             provider="wiki" if platform == "wiki" else "web",
             via="html",
             notes=notes,

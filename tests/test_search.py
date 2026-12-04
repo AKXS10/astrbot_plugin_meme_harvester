@@ -8,6 +8,7 @@ from pathlib import Path
 
 from harvester.config import Settings
 from harvester.models import MemeCandidate
+from harvester import search as search_module
 from harvester.search import INJECT_HEADER, MemeSearch
 from harvester.storage import Storage
 
@@ -99,6 +100,40 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_describe_unknown(self) -> None:
         self.assertEqual(await self.search.describe("不存在的词"), "")
+
+    async def test_describe_does_not_expose_unpublished_terms(self) -> None:
+        for term, status in (("待审核梗", "draft"), ("已归档梗", "published")):
+            await self.storage.upsert_meme(
+                MemeCandidate(term=term, definition="不应出现在聊天中", confidence=0.9),
+                origin="BV2",
+                default_status=status,
+            )
+        archived = await self.storage.find_meme("已归档梗")
+        await self.storage.update_meme(archived["id"], status="archived")
+        self.assertEqual(await self.search.describe("待审核梗"), "")
+        self.assertEqual(await self.search.describe("已归档梗"), "")
+
+
+class EventScopeTests(unittest.TestCase):
+    def test_group_scope_takes_precedence_over_sender(self) -> None:
+        class Event:
+            def get_group_id(self):
+                return "123"
+
+            def get_sender_id(self):
+                return "456"
+
+        self.assertEqual(search_module.scope_for_event(Event()), "group:123")
+
+    def test_private_scope_uses_sender(self) -> None:
+        class Event:
+            def get_group_id(self):
+                return None
+
+            def get_sender_id(self):
+                return "456"
+
+        self.assertEqual(search_module.scope_for_event(Event()), "private:456")
 
 
 if __name__ == "__main__":

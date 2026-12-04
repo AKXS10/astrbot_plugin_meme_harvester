@@ -9,12 +9,14 @@ from harvester.bili.client import BiliError
 from harvester.config import Settings
 from harvester.constants import ErrorCode
 from harvester.sources.classify import classify_url, normalize_url
+from harvester.sources.media import _pick_subtitle
 from harvester.sources.vtt import parse_srt, parse_subtitle_text, parse_vtt
 from harvester.sources.webpage import (
     SSRFGuard,
     WebPageResolver,
     extract_readable,
     looks_like_wiki,
+    text_to_segments,
     wiki_page_title,
 )
 
@@ -73,6 +75,31 @@ class SubtitleParseTests(unittest.TestCase):
         self.assertEqual(len(parse_subtitle_text(VTT, "vtt")), 2)
         self.assertEqual(parse_subtitle_text("", "vtt"), [])
 
+    def test_multiple_cues_with_crlf(self) -> None:
+        fixtures = (
+            (parse_srt, SRT, [(0, 2500, "第一句台词"), (2500, 5000, "第二句台词")]),
+            (parse_vtt, VTT, [
+                (3000, 6000, "今天讲一个梗叫做尊嘟假嘟"),
+                (6000, 9000, "尊嘟假嘟就是真的假的的谐音"),
+            ]),
+        )
+        for parse, content, expected in fixtures:
+            with self.subTest(parser=parse.__name__):
+                segments = parse(content.replace("\n", "\r\n"))
+                self.assertEqual([(s.start_ms, s.end_ms, s.text) for s in segments], expected)
+
+    def test_unsupported_ass_does_not_hide_automatic_subtitles(self) -> None:
+        ass = {"zh-Hans": [{"ext": "ass", "url": "https://example.com/zh.ass"}]}
+        vtt_url = "https://example.com/en.vtt"
+        fixtures = (
+            ({}, ("", "", "", False)),
+            ({"en": [{"ext": "vtt", "url": vtt_url}]}, (vtt_url, "vtt", "en", True)),
+        )
+        for automatic, expected in fixtures:
+            with self.subTest(has_automatic=bool(automatic)):
+                info = {"subtitles": ass, "automatic_captions": automatic}
+                self.assertEqual(_pick_subtitle(info), expected)
+
 
 class ClassifyTests(unittest.TestCase):
     def test_bilibili(self) -> None:
@@ -89,7 +116,8 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(route.kind, "media")
         self.assertEqual(route.platform, "youtube")
         self.assertEqual(classify_url("https://v.douyin.com/iAbCdE/").platform, "douyin")
-        self.assertEqual(classify_url("https://files.example.com/a/b.mp4").kind, "media")
+        self.assertEqual(classify_url("https://files.example.com/a/b.mp4").kind, "unsupported")
+        self.assertEqual(classify_url("http://www.youtube.com/watch?v=abc123").kind, "unsupported")
 
     def test_wiki_and_web(self) -> None:
         self.assertEqual(classify_url("https://zh.moegirl.org.cn/尊嘟假嘟").kind, "wiki")
@@ -147,12 +175,36 @@ class ReadableTests(unittest.TestCase):
         _, blocks = extract_readable(html)
         self.assertEqual(blocks, ["正文内容"])
 
+    def test_splits_long_paragraph_without_punctuation(self) -> None:
+        paragraph = "甲" * 280 + "末尾"
+        segments = text_to_segments([paragraph])
+        self.assertEqual([s.text for s in segments], ["甲" * 280, "末尾"])
+
 
 class WebResolverTests(unittest.IsolatedAsyncioTestCase):
     def make_settings(self, **kwargs) -> Settings:
         values = {"web_min_chars": 5, "max_source_chars": 10_000, "web_timeout": 5}
         values.update(kwargs)
         return Settings(**values)
+
+    async def test_source_budget_limits_llm_segments(self) -> None:
+        html = f"<article><p>{'甲' * 1400}</p><p>{'乙' * 1000}</p></article>"
+
+        def handler(url, params, headers):
+            if "/api.php" in url:
+                return {"parse": {"title": "示例", "text": html}}
+            return html
+
+        resolver = WebPageResolver(
+            FakeTransport(handler),
+            lambda: self.make_settings(max_source_chars=2000),
+            guard=public_guard(),
+        )
+        for url in ("https://example.com/post", "https://example.com/wiki/Example"):
+            with self.subTest(url=url):
+                doc = await resolver.fetch(url)
+                self.assertEqual(doc.text, "甲" * 1400 + "\n\n" + "乙" * 598)
+                self.assertEqual("".join(s.text for s in doc.segments), "甲" * 1400 + "乙" * 598)
 
     async def test_mediawiki_api(self) -> None:
         def handler(url, params, headers):
@@ -214,6 +266,115 @@ class WebResolverTests(unittest.IsolatedAsyncioTestCase):
             await resolver.fetch("https://example.com/a")
         self.assertEqual(ctx.exception.code, ErrorCode.WEB_FETCH_FAILED)
 
+    async def test_cookie_scope_and_redirect(self):
+        from harvester.bili.http import HttpResponse
+
+        seen = []
+        def handler(url, params, headers):
+            seen.append(headers.get("Cookie"))
+            if url.endswith("/start"):
+                return HttpResponse(302, "", headers={"location": "https://other.com/end"})
+            return "<p>example body</p>"
+
+        settings = self.make_settings(web_cookies="secret")
+        resolver = WebPageResolver(FakeTransport(handler), lambda: settings, guard=public_guard())
+        await resolver.fetch("https://example.com/")
+        self.assertEqual(seen, [None])
+        settings.web_cookie_hosts = "example.com, other.com"
+        await resolver.fetch("https://example.com/start")
+        await resolver.fetch("https://sub.example.com/")
+        await resolver.fetch("http://example.com/")
+        self.assertEqual(seen, [None, "secret", None, None, None])
+
+    async def test_private_redirect(self):
+        from harvester.bili.http import HttpResponse
+
+        transport = FakeTransport(lambda *_: HttpResponse(
+            302, "", headers={"location": "//127.0.0.1/"}
+        ))
+        resolver = WebPageResolver(transport, guard=public_guard())
+        with self.assertRaises(BiliError) as ctx:
+            await resolver.fetch("https://example.com/")
+        self.assertEqual(ctx.exception.code, ErrorCode.SSRF_BLOCKED)
+        self.assertEqual(len(transport.calls), 1)
+
+    async def test_disabled_web(self):
+        transport = FakeTransport(lambda *_: "")
+        resolver = WebPageResolver(
+            transport, lambda: self.make_settings(web_enabled=False), guard=public_guard()
+        )
+        with self.assertRaises(BiliError):
+            await resolver.fetch("https://example.com/")
+        self.assertFalse(transport.calls)
+
+    async def test_connection_rechecks_resolved_addresses(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from harvester.bili.http import AiohttpTransport
+
+        class Connector:
+            async def _resolve_host(self, host, port, traces=None):
+                return [{"host": "8.8.8.8"}, {"host": "127.0.0.1"}]
+
+        fake = SimpleNamespace(TCPConnector=Connector, ClientTimeout=dict,
+                               DummyCookieJar=list, ClientSession=SimpleNamespace)
+        await public_guard().check("https://example.com/")
+        with patch.dict(sys.modules, aiohttp=fake):
+            session = AiohttpTransport()._ensure_session()
+            self.assertIsInstance(session.cookie_jar, list)
+            with self.assertRaises(BiliError) as ctx:
+                await session.connector._resolve_host("example.com", 443)
+            self.assertEqual(ctx.exception.code, ErrorCode.SSRF_BLOCKED)
+
+    async def test_aiohttp_connector_rejects_private_literal(self):
+        try:
+            import aiohttp
+        except ImportError:
+            self.skipTest("aiohttp unavailable")
+        from harvester.bili.http import AiohttpTransport
+
+        transport = AiohttpTransport()
+        try:
+            session = transport._ensure_session()
+            self.assertIsInstance(session.cookie_jar, aiohttp.DummyCookieJar)
+            with self.assertRaises(BiliError) as ctx:
+                await session.connector._resolve_host("127.0.0.1", 443)
+            self.assertEqual(ctx.exception.code, ErrorCode.SSRF_BLOCKED)
+        finally:
+            await transport.close()
+
+    async def test_userinfo_rejected(self):
+        transport = FakeTransport(lambda *_: "")
+        with self.assertRaises(BiliError) as ctx:
+            await WebPageResolver(transport, guard=public_guard()).fetch(
+                "https://user@example.com/"
+            )
+        self.assertEqual(ctx.exception.code, ErrorCode.BAD_URL)
+        self.assertFalse(transport.calls)
+
+    async def test_arbitrary_media_links_not_passed_to_ytdlp(self):
+        from harvester.sources.media import MediaResolver
+
+        resolver = MediaResolver()
+        resolver.guard = public_guard()
+        resolver._probe_sync = lambda _: {}
+        for url in ("https://files.example.com/x.mp4", "https://t.co/test",
+                    "https://youtube.com.example.com/x.mp4"):
+            with self.assertRaises(BiliError) as ctx:
+                await resolver.probe(url)
+            self.assertEqual(ctx.exception.code, ErrorCode.MEDIA_UNSUPPORTED)
+
+    async def test_private_media(self):
+        from harvester.sources.media import MediaResolver
+
+        resolver = MediaResolver()
+        resolver._probe_sync = lambda _: {}
+        with self.assertRaises(BiliError) as ctx:
+            await resolver.probe("https://127.0.0.1/test.mp4")
+        self.assertEqual(ctx.exception.code, ErrorCode.SSRF_BLOCKED)
+
     async def test_cookie_header_sent(self) -> None:
         seen: dict[str, str] = {}
 
@@ -224,7 +385,7 @@ class WebResolverTests(unittest.IsolatedAsyncioTestCase):
 
         resolver = WebPageResolver(
             FakeTransport(handler),
-            lambda: self.make_settings(web_cookies="a=1; b=2"),
+            lambda: self.make_settings(web_cookies="a=1; b=2", web_cookie_hosts="example.com"),
             guard=public_guard(),
         )
         await resolver.fetch("https://example.com/post")

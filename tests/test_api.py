@@ -4,19 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from harvester.config import Settings
 
 try:
     from harvester import api as api_module
-    from harvester.api import WebApi
-    from harvester.config import Settings
+except ModuleNotFoundError as exc:
+    if exc.name != "astrbot":
+        raise
+    web = SimpleNamespace(
+        request=None,
+        json_response=lambda body, status_code=200: SimpleNamespace(
+            body=json.dumps(body), status_code=status_code
+        ),
+        file_response=lambda path, filename, content_type: SimpleNamespace(
+            headers={"content-disposition": filename}
+        ),
+    )
+    with patch.dict(sys.modules, {"astrbot.api.web": web}):
+        from harvester import api as api_module
 
-    HAS_ASTRBOT = True
-except Exception:  # pragma: no cover - 纯 CI 环境没有 AstrBot
-    api_module = None  # type: ignore[assignment]
-    WebApi = None  # type: ignore[assignment]
-    Settings = None  # type: ignore[assignment]
-    HAS_ASTRBOT = False
+WebApi = api_module.WebApi
 
 
 class FakeQuery:
@@ -186,9 +198,9 @@ def body(response) -> dict:
     return json.loads(raw)
 
 
-@unittest.skipUnless(HAS_ASTRBOT, "需要 AstrBot 运行环境")
 class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.addCleanup(setattr, api_module, "request", api_module.request)
         self.plugin = FakePlugin()
         self.api = WebApi(self.plugin)
 
@@ -203,6 +215,12 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data["providers"][0]["id"], "p1")
         self.assertEqual(data["version"], "0.1.0")
         self.assertEqual(self.plugin.started, 1)
+
+    def test_settings_save_parses_false_string(self) -> None:
+        self.use(payload={"web_enabled": "false"})
+        response = body(run(self.api.settings_save()))
+        self.assertTrue(response["ok"])
+        self.assertIs(self.plugin.storage.saved_settings["web_enabled"], False)
 
     def test_memes_pagination(self) -> None:
         self.use(query={"query": "典", "limit": "10", "offset": "0"})
@@ -292,6 +310,16 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data["task_id"], "task-1")
         self.assertEqual(self.plugin.queue.submitted[0][0], "video")
 
+    def test_parse_keeps_separate_tasks_for_different_pages(self) -> None:
+        self.use(payload={"url": "https://www.bilibili.com/video/BV1xx411c7mD?p=1"})
+        run(self.api.parse())
+        self.use(payload={"url": "https://www.bilibili.com/video/BV1xx411c7mD?p=3"})
+        run(self.api.parse())
+        first, third = self.plugin.queue.submitted
+        self.assertNotEqual(first[1], third[1])
+        self.assertEqual(third[2]["bvid"], "BV1xx411c7mD")
+        self.assertEqual(third[2]["page"], 3)
+
     def test_parse_rejects_collection_link(self) -> None:
         self.use(payload={"url": "https://space.bilibili.com/1/channel/collectiondetail?sid=2"})
         payload = body(run(self.api.parse()))
@@ -332,6 +360,31 @@ class ApiTests(unittest.TestCase):
         payload = body(run(self.api.settings_save()))
         self.assertFalse(payload["ok"])
 
+    def test_settings_responses_do_not_reveal_web_cookie(self) -> None:
+        self.plugin._settings.web_cookies = "SESSION=private-value"
+        self.use()
+        for handler in (self.api.status, self.api.settings):
+            payload = body(run(handler()))["data"]
+            settings = payload["settings"] if "settings" in payload else payload
+            self.assertEqual(settings["web_cookies"], "")
+            self.assertTrue(settings["web_cookies_configured"])
+
+    def test_settings_save_blank_web_cookie_keeps_existing_secret(self) -> None:
+        self.plugin._settings.web_cookies = "SESSION=private-value"
+        self.use(payload={"web_cookies": "", "request_interval": 2.5})
+        payload = body(run(self.api.settings_save()))
+        self.assertTrue(payload["ok"])
+        self.assertNotIn("web_cookies", self.plugin.storage.saved_settings)
+        self.assertEqual(payload["data"]["settings"]["web_cookies"], "")
+        self.assertNotIn("private-value", json.dumps(payload))
+
+    def test_settings_save_explicitly_clears_web_cookie(self) -> None:
+        self.plugin._settings.web_cookies = "SESSION=private-value"
+        self.use(payload={"clear_web_cookies": True})
+        payload = body(run(self.api.settings_save()))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(self.plugin.storage.saved_settings["web_cookies"], "")
+
     def test_slang_validation(self) -> None:
         self.use(payload={"scope": "group:1", "term": "x", "definition": "y"})
         payload = body(run(self.api.slang_save()))
@@ -346,6 +399,14 @@ class ApiTests(unittest.TestCase):
         self.use(payload={})
         payload = body(run(self.api.auth_cookie()))
         self.assertFalse(payload["ok"])
+
+    def test_missing_review_returns_error(self) -> None:
+        async def missing(review_id, action):
+            return False
+
+        self.plugin.storage.resolve_review = missing
+        self.use(payload={"id": 42, "action": "approve"})
+        self.assertFalse(body(run(self.api.review_resolve()))["ok"])
 
     def test_review_resolve_validation(self) -> None:
         self.use(payload={"id": 1, "action": "maybe"})

@@ -156,11 +156,12 @@ class VideoPipeline:
 
         bvid, aid = _split_video_key(bvid)
         info = await self.client.get_video_info(bvid=bvid, aid=aid)
-        if page > 1 and info.pages:
+        if page > 1:
             match = next((p for p in info.pages if int(p.get("page") or 0) == page), None)
-            if match is not None:
-                info.page_no = page
-                info.cid = int(match.get("cid") or 0)
+            if match is None:
+                raise BiliError(ErrorCode.BAD_URL, f"视频没有第 {page} P")
+            info.page_no = page
+            info.cid = int(match.get("cid") or 0)
         result.video_key = info.video_key
         result.title = info.title
 
@@ -322,27 +323,29 @@ class VideoPipeline:
                 )
                 if upsert.created:
                     result.memes_created += 1
-                if upsert.conflict:
-                    result.conflicts += 1
+                if upsert.meme_id and (upsert.conflict or (upsert.created and settings.review_required)):
+                    kind = "conflict" if upsert.conflict else "draft"
+                    result.conflicts += bool(upsert.conflict)
                     review_id = await self.storage.add_review(
-                        "conflict",
+                        kind,
                         {
                             "meme_id": upsert.meme_id,
                             "term": candidate.term,
                             "incoming": candidate.to_dict(),
                             "bvid": info.bvid,
                         },
-                        reason=upsert.conflict,
-                        dedupe_key=f"conflict:{upsert.meme_id}:{text_hash[:8]}",
+                        reason=upsert.conflict or "新词条待发布",
+                        dedupe_key=f"{kind}:{upsert.meme_id}:{text_hash[:8]}",
                     )
                     if review_id:
                         result.reviews += 1
 
-            await self.storage.set_video_status(info.video_key, "done")
+            final_status = "partial" if outcome.failed_chunks else "done"
+            await self.storage.set_video_status(info.video_key, final_status)
             await self.storage.add_log(
-                "info", "video_done", f"{info.bvid} 抽取 {result.memes_total} 条，新增 {result.memes_created} 条"
+                "info", f"video_{final_status}", f"{info.bvid} 抽取 {result.memes_total} 条，新增 {result.memes_created} 条"
             )
-            result.status = "done"
+            result.status = final_status
         except BiliError as exc:
             result.status = "failed"
             result.error = exc.code.value
@@ -468,7 +471,7 @@ class VideoPipeline:
         self,
         raw: str,
         *,
-        page: int = 1,
+        page: int | None = None,
         force: bool = False,
         progress: ProgressFn | None = None,
     ) -> VideoResult:
@@ -487,7 +490,7 @@ class VideoPipeline:
                 raise BiliError(ErrorCode.BAD_URL, target.reason or "无法识别的 B 站链接")
             bvid = target.bvid or f"av{target.aid}"
             return await self.process_video(
-                bvid, page=page or target.page, force=force, progress=progress
+                bvid, page=target.page if page is None else page, force=force, progress=progress
             )
         if route.kind == "media":
             return await self.process_media(route.url, force=force, progress=progress)
@@ -652,29 +655,31 @@ class VideoPipeline:
                 )
                 if upsert.created:
                     result.memes_created += 1
-                if upsert.conflict:
-                    result.conflicts += 1
+                if upsert.meme_id and (upsert.conflict or (upsert.created and settings.review_required)):
+                    kind = "conflict" if upsert.conflict else "draft"
+                    result.conflicts += bool(upsert.conflict)
                     review_id = await self.storage.add_review(
-                        "conflict",
+                        kind,
                         {
                             "meme_id": upsert.meme_id,
                             "term": candidate.term,
                             "incoming": candidate.to_dict(),
                             "source": origin,
                         },
-                        reason=upsert.conflict,
-                        dedupe_key=f"conflict:{upsert.meme_id}:{text_hash[:8]}",
+                        reason=upsert.conflict or "新词条待发布",
+                        dedupe_key=f"{kind}:{upsert.meme_id}:{text_hash[:8]}",
                     )
                     if review_id:
                         result.reviews += 1
 
-            await self.storage.set_video_status(source_id, "done", platform=platform)
+            final_status = "partial" if outcome.failed_chunks else "done"
+            await self.storage.set_video_status(source_id, final_status, platform=platform)
             await self.storage.add_log(
                 "info",
-                "source_done",
+                f"source_{final_status}",
                 f"{source_id}（{platform}）抽取 {result.memes_total} 条，新增 {result.memes_created} 条",
             )
-            result.status = "done"
+            result.status = final_status
         except BiliError as exc:
             result.status = "failed"
             result.error = exc.code.value

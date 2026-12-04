@@ -94,13 +94,13 @@
           </div>
           <div class="input-row mt">
             <label class="chk" for="parse-page">B 站分 P</label>
-            <input id="parse-page" type="number" min="1" value="1" class="narrow" />
+            <input id="parse-page" type="number" min="1" placeholder="留空按链接" class="narrow" />
             <label class="chk"><input type="checkbox" id="parse-force" /> 强制重解析（忽略已入库记录）</label>
           </div>
           <p class="muted small">
             解析在后台队列执行，可关闭页面；进度见下方任务列表。B 站优先取 CC/AI 字幕；其它平台先取平台字幕，
             没有字幕且已安装 faster-whisper 时下载音频本地转写；萌娘百科 / MediaWiki 走 API，普通网页提取正文。
-            仅入库「词条 + 释义 + 出处」，不保存全文字幕。
+            词条与出处长期入库；原文会暂存于数据库和 temp 目录，并按设置的保留期限清理。
           </p>
         </div>
         <div class="card">

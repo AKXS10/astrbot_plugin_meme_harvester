@@ -160,6 +160,42 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again.status, "skipped")
         self.assertEqual(await self.storage.count_memes(), 1)
 
+    async def test_malformed_llm_result_fails_and_can_retry(self) -> None:
+        pipeline = VideoPipeline(
+            self.client, self.storage, make_extractor("不是 JSON"), lambda: self.settings
+        )
+        with self.assertRaises(BiliError) as ctx:
+            await pipeline.process_video("BV1xx411c7mD")
+        self.assertEqual(ctx.exception.code, ErrorCode.LLM_FAILED)
+        video = await self.storage.get_video("BV1xx411c7mD")
+        self.assertEqual(video["status"], "failed")
+        retried = await self.pipeline.process_video("BV1xx411c7mD")
+        self.assertEqual(retried.status, "done")
+
+    async def test_partial_llm_failure_keeps_source_retryable(self) -> None:
+        self.settings = Settings(review_required=False, chunk_chars=800, max_chunks=8)
+        self.client.payload = {
+            "body": [
+                {"from": 0, "to": 3, "content": "尊嘟假嘟就是真的假的的谐音，弹幕都在刷" + "文字" * 350},
+                {"from": 3, "to": 6, "content": "另一段讲一个梗" + "文字" * 350},
+            ]
+        }
+        responses = [LLM_JSON, "不是 JSON"]
+
+        async def complete(system: str, user: str) -> str:
+            return responses.pop(0)
+
+        pipeline = VideoPipeline(
+            self.client, self.storage, MemeExtractor(complete), lambda: self.settings
+        )
+        result = await pipeline.process_video("BV1xx411c7mD")
+        self.assertEqual(result.memes_created, 1)
+        self.assertEqual(result.status, "partial")
+        video = await self.storage.get_video("BV1xx411c7mD")
+        self.assertEqual(video["status"], "partial")
+        retried = await self.pipeline.process_video("BV1xx411c7mD")
+        self.assertEqual(retried.status, "done")
+
     async def test_subtitle_timeline_mismatch_falls_back_to_asr(self) -> None:
         """字幕时间轴远超视频时长时改走本地转写，而不是把别人的字幕入库。"""
         self.client.payload = {
@@ -247,6 +283,10 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "done")
         self.assertEqual(await self.storage.count_memes("draft"), 1)
         self.assertEqual(await self.storage.pending_sync_memes(), [])
+        self.assertEqual(result.reviews, 1)
+        review, = await self.storage.list_reviews()
+        self.assertTrue(await self.storage.resolve_review(review["id"], "approve"))
+        self.assertEqual(await self.storage.count_memes("published"), 1)
 
     async def test_conflict_goes_to_review(self) -> None:
         await self.pipeline.process_video("BV1xx411c7mD", force=True)
@@ -277,6 +317,13 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         video = await self.storage.get_video("BV1xx411c7mD_p3")
         self.assertIsNotNone(video)
         self.assertEqual(video["cid"], 202)
+
+    async def test_missing_page_is_rejected_instead_of_using_p1(self) -> None:
+        self.client.info = make_info(pages=2)
+        with self.assertRaises(BiliError) as ctx:
+            await self.pipeline.process_video("BV1xx411c7mD", page=3)
+        self.assertEqual(ctx.exception.code, ErrorCode.BAD_URL)
+        self.assertIsNone(await self.storage.get_video("BV1xx411c7mD"))
 
     async def test_ai_track_resolves_url(self) -> None:
         self.client.tracks = [Track(lan="ai-zh", url="", ai_status=1, is_ai=True)]

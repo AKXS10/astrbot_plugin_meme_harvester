@@ -141,6 +141,18 @@ class ExtractorTests(unittest.IsolatedAsyncioTestCase):
         outcome = await extractor.extract("标题", "UP", [[seg(0, "有个梗")]])
         self.assertEqual(outcome.candidates, [])
         self.assertEqual(outcome.dropped, 1)
+        self.assertEqual(outcome.failed_chunks, 1)
+
+    async def test_missing_memes_array_counts_as_failed_chunk(self) -> None:
+        extractor, _ = self.build(['{"answer": "有个梗"}'])
+        outcome = await extractor.extract("标题", "UP", [[seg(0, "有个梗")]])
+        self.assertEqual(outcome.failed_chunks, 1)
+
+    async def test_empty_memes_array_is_valid_result(self) -> None:
+        extractor, _ = self.build(['{"memes": []}'])
+        outcome = await extractor.extract("标题", "UP", [[seg(0, "有个梗")]])
+        self.assertEqual(outcome.candidates, [])
+        self.assertEqual(outcome.failed_chunks, 0)
 
     async def test_chunks_without_keywords_use_fallback(self) -> None:
         chunks = [[seg(0, "普通内容")], [seg(1, "更多普通内容")], [seg(2, "第三段")]]

@@ -19,6 +19,7 @@ from ..constants import (
 from ..models import Track, VideoInfo
 from .cookies import cookie_header, merge_set_cookies, parse_cookie_string
 from .http import HttpResponse
+from .urls import parse_target
 from .wbi import sign_params
 
 LOGIN_CODES = {-101, -352, 61000}
@@ -87,7 +88,7 @@ class BiliClient:
                 await asyncio.sleep(wait)
             self._last_request = time.monotonic()
 
-    def _headers(self, referer: str | None = None) -> dict[str, str]:
+    def _headers(self, referer: str | None = None, *, include_cookies: bool = True) -> dict[str, str]:
         headers = {
             "User-Agent": self.user_agent,
             "Referer": referer or BILI_REFERER,
@@ -95,7 +96,7 @@ class BiliClient:
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
         }
-        cookie = cookie_header(self.cookies)
+        cookie = cookie_header(self.cookies) if include_cookies else ""
         if cookie:
             headers["Cookie"] = cookie
         return headers
@@ -142,6 +143,7 @@ class BiliClient:
         response: HttpResponse | None = None
         for attempt in (1, 2):
             try:
+                request_cookies = self.cookies
                 response = await self._transport.get(
                     url, params=query_params, headers=self._headers(referer)
                 )
@@ -158,7 +160,7 @@ class BiliClient:
                     f"B 站请求超时或网络异常（{type(exc).__name__}）：{path}",
                 ) from exc
         assert response is not None
-        merge_set_cookies(self.cookies, response.set_cookies)
+        merge_set_cookies(request_cookies, response.set_cookies)
         if response.status == 412:
             self._trip_breaker(host)
             raise BiliError(ErrorCode.RISK_CONTROL, api_code=-412)
@@ -317,7 +319,7 @@ class BiliClient:
             url = "https:" + url
         if not url.startswith("http"):
             raise BiliError(ErrorCode.DOWNLOAD_FAILED, f"音频地址不合法：{url[:100]}")
-        headers = self._headers("https://www.bilibili.com")
+        headers = self._headers("https://www.bilibili.com", include_cookies=False)
         headers.pop("Accept", None)
         raw, meta = await self._transport.get_bytes(url, headers=headers, max_bytes=max_bytes)
         if meta.status >= 400 or not raw:
@@ -381,7 +383,9 @@ class BiliClient:
         await self._throttle()
         self.stats["requests"] += 1
         try:
-            response: HttpResponse = await self._transport.get(url, headers=self._headers())
+            response: HttpResponse = await self._transport.get(
+                url, headers=self._headers(include_cookies=False)
+            )
         except BiliError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -389,7 +393,6 @@ class BiliClient:
                 ErrorCode.SUBTITLE_EXPIRED,
                 f"字幕下载失败（{exc.__class__.__name__}）：{url[:100]}",
             ) from exc
-        merge_set_cookies(self.cookies, response.set_cookies)
         if response.status in (401, 403, 404):
             raise BiliError(ErrorCode.SUBTITLE_EXPIRED, api_code=response.status)
         try:
@@ -440,9 +443,12 @@ class BiliClient:
 
     async def resolve_short_link(self, url: str) -> str:
         """短链跟随重定向，返回最终 URL。"""
+        target = parse_target(url)
+        if target.kind != "short":
+            raise BiliError(ErrorCode.BAD_URL, target.reason or "不是 B 站短链")
         await self._throttle()
-        response = await self._transport.get(url, headers=self._headers())
-        return response.url or url
+        response = await self._transport.get(target.raw, headers=self._headers(include_cookies=False))
+        return response.url or target.raw
 
 
 def _key_from_url(url: str) -> str:

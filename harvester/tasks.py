@@ -107,7 +107,8 @@ class TaskQueue:
         # 各自 clear/create 导致重复排队或把对方刚创建的任务清掉
         async with self._submit_lock:
             for record in await self.storage.find_tasks_by_target(target, kind=kind):
-                await self.clear(record["id"])
+                if not await self.clear(record["id"]):
+                    return record["id"]
             task_id = await self.storage.create_task(kind, target, payload)
         self._spawn(task_id, kind, target, dict(payload))
         return task_id
@@ -153,6 +154,13 @@ class TaskQueue:
         task.add_done_callback(_cleanup)
 
     async def _execute(self, task_id: str, kind: str, target: str, payload: dict[str, Any]) -> None:
+        try:
+            await self._run_task(task_id, kind, target, payload)
+        except asyncio.CancelledError:
+            await self.storage.update_task(task_id, status="cancelled", last_error="用户取消")
+            raise
+
+    async def _run_task(self, task_id: str, kind: str, target: str, payload: dict[str, Any]) -> None:
         concurrency = max(1, min(4, int(getattr(self._settings(), "queue_concurrency", 1) or 1)))
         async with self._limiter.slot(concurrency):
             await self.storage.update_task(task_id, status="running", progress=1)
@@ -160,9 +168,6 @@ class TaskQueue:
             progress = self._progress_fn(task_id, payload, state)
             try:
                 result = await self._dispatch(kind, target, payload, progress)
-            except asyncio.CancelledError:
-                await self.storage.update_task(task_id, status="cancelled", last_error="用户取消")
-                raise
             except BiliError as exc:
                 merged = dict(payload)
                 merged["stage"] = state["stage"] or merged.get("stage", "")
@@ -221,7 +226,7 @@ class TaskQueue:
     ) -> Any:
         if kind == "video":
             result = await self.pipeline.process_video(
-                target,
+                str(payload.get("bvid") or target),
                 page=int(payload.get("page") or 1),
                 force=_as_bool(payload.get("force"), False),
                 progress=progress,
@@ -230,7 +235,7 @@ class TaskQueue:
         if kind == "url":
             result = await self.pipeline.process_url(
                 str(payload.get("url") or target),
-                page=int(payload.get("page") or 1),
+                page=int(payload["page"]) if payload.get("page") else None,
                 force=_as_bool(payload.get("force"), False),
                 progress=progress,
             )

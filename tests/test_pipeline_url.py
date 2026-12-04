@@ -10,6 +10,7 @@ from typing import Any
 from harvester.bili.client import BiliError
 from harvester.config import Settings
 from harvester.constants import ErrorCode
+from harvester.extractor import MemeExtractor
 from harvester.models import Segment
 from harvester.pipeline import VideoPipeline
 from harvester.sources.media import MediaOutcome
@@ -116,6 +117,15 @@ class PipelineUrlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.provider, "cc")
         self.assertEqual(result.platform, "bilibili")
 
+    async def test_bilibili_url_uses_link_page_when_not_overridden(self) -> None:
+        client = FakeBiliClient(make_info(pages=3))
+        pipeline = VideoPipeline(client, self.storage, make_extractor(), lambda: self.settings)
+        result = await pipeline.process_url("https://www.bilibili.com/video/BV1xx411c7mD?p=3")
+        self.assertEqual(result.status, "done")
+        video = await self.storage.get_video("BV1xx411c7mD_p3")
+        self.assertIsNotNone(video)
+        self.assertEqual(video["cid"], 202)
+
     async def test_media_url(self) -> None:
         media = FakeMedia(media_outcome())
         pipeline = self.build(media=media)
@@ -150,6 +160,34 @@ class PipelineUrlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.memes_created, 1)
         video = await self.storage.get_video("web:0123456789abcdef", platform="wiki")
         self.assertEqual(video["status"], "done")
+
+    async def test_partial_page_llm_failure_keeps_source_retryable(self) -> None:
+        self.settings = Settings(review_required=False, chunk_chars=800, max_chunks=8)
+        doc = page_doc()
+        doc.segments = [
+            Segment(0, 0, 0, "尊嘟假嘟就是真的假的的谐音" + "文字" * 350),
+            Segment(1, 0, 0, "另一段讲一个梗" + "文字" * 350),
+        ]
+        responses = [LLM_JSON, "不是 JSON"]
+
+        async def complete(system: str, user: str) -> str:
+            return responses.pop(0)
+
+        web = FakeWeb(doc)
+        pipeline = VideoPipeline(
+            FakeBiliClient(make_info()),
+            self.storage,
+            MemeExtractor(complete),
+            lambda: self.settings,
+            web_resolver=web,
+        )
+        result = await pipeline.process_page(doc.url)
+        self.assertEqual(result.memes_created, 1)
+        self.assertEqual(result.status, "partial")
+        source = await self.storage.get_video(doc.source_id, platform="wiki")
+        self.assertEqual(source["status"], "partial")
+        retried = await self.build(web=web).process_page(doc.url)
+        self.assertEqual(retried.status, "done")
 
     async def test_process_url_dispatches_media(self) -> None:
         media = FakeMedia(media_outcome())

@@ -364,6 +364,10 @@ class Storage:
         def run() -> None:
             with self._conn() as conn:
                 conn.execute(
+                    "UPDATE auth_accounts SET status='inactive', updated_at=? WHERE status='ok' AND mid<>?",
+                    (now, mid),
+                )
+                conn.execute(
                     "INSERT INTO auth_accounts(mid, uname, cookies_enc, source, status, last_ok_at, expires_hint, created_at, updated_at) "
                     "VALUES(?, ?, ?, ?, 'ok', ?, ?, ?, ?) "
                     "ON CONFLICT(mid) DO UPDATE SET uname=excluded.uname, cookies_enc=excluded.cookies_enc, "
@@ -411,6 +415,19 @@ class Storage:
 
         await self._write(run)
 
+    async def clear_account_sessions(self, mid: int | None) -> None:
+        def run() -> None:
+            with self._conn() as conn:
+                if mid is not None:
+                    conn.execute("DELETE FROM auth_accounts WHERE mid=?", (mid,))
+                conn.execute(
+                    "UPDATE auth_accounts SET status='inactive', cookies_enc='', updated_at=? "
+                    "WHERE cookies_enc<>'' OR status='ok'",
+                    (utcnow(),),
+                )
+
+        await self._write(run)
+
     # ---------------------------------------------------------------- 视频
 
     @staticmethod
@@ -447,6 +464,7 @@ class Storage:
                 "aid=excluded.aid, cid=excluded.cid, title=excluded.title, owner_name=excluded.owner_name, "
                 "owner_mid=excluded.owner_mid, pubdate=excluded.pubdate, duration=excluded.duration, "
                 "season_id=excluded.season_id, page_no=excluded.page_no, is_charge_blocked=excluded.is_charge_blocked, "
+                "status=excluded.status, last_error='', "
                 "source_label=excluded.source_label, url=excluded.url, updated_at=excluded.updated_at",
                 (
                     info.platform or "bilibili",
@@ -529,8 +547,12 @@ class Storage:
         chars = sum(len(s.text) for s in segments)
         with self._conn() as conn:
             cursor = conn.execute(
-                "INSERT OR IGNORE INTO transcripts(video_id, lang, provider, segments_json, text_hash, char_count, fetched_at) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO transcripts(video_id, lang, provider, segments_json, text_hash, char_count, fetched_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(video_id, lang, provider, text_hash) DO UPDATE SET "
+                "segments_json=excluded.segments_json, char_count=excluded.char_count, "
+                "fetched_at=excluded.fetched_at, raw_deleted_at=NULL "
+                "WHERE transcripts.raw_deleted_at IS NOT NULL",
                 (video_db_id, lang, provider, payload, text_hash, chars, utcnow()),
             )
             return cursor.rowcount > 0
@@ -657,11 +679,13 @@ class Storage:
             new_def = clean_text(candidate.definition)
             if old_def and new_def and old_def != new_def:
                 conflict = "定义与已有词条不一致"
+                updates.clear()
+                filled.clear()
 
             updates["heat"] = int(row["heat"]) + 1
             updates["last_seen"] = now
             updates["updated_at"] = now
-            if float(candidate.confidence) > float(row["confidence"]):
+            if not conflict and float(candidate.confidence) > float(row["confidence"]):
                 updates["confidence"] = float(candidate.confidence)
             if row["status"] == "draft" and float(candidate.confidence) >= min_confidence and not conflict:
                 updates["status"] = default_status
@@ -875,13 +899,13 @@ class Storage:
 
         return await self._write(run)
 
-    async def pending_sync_memes(self, limit: int = 50) -> list[dict[str, Any]]:
+    async def pending_sync_memes(self, limit: int = 50, *, min_confidence: float = 0.0) -> list[dict[str, Any]]:
         def run() -> list[dict[str, Any]]:
             with self._conn() as conn:
                 rows = conn.execute(
-                    "SELECT * FROM memes WHERE sync_state='pending' AND status='published' "
+                    "SELECT * FROM memes WHERE sync_state='pending' AND status='published' AND confidence>=? "
                     "ORDER BY updated_at ASC LIMIT ?",
-                    (int(limit),),
+                    (float(min_confidence), int(limit)),
                 ).fetchall()
             return [dict(r) for r in rows]
 
@@ -955,13 +979,63 @@ class Storage:
                     "SELECT * FROM review_queue WHERE status=? ORDER BY created_at DESC LIMIT ?",
                     (status, int(limit)),
                 ).fetchall()
-            return [dict(r) for r in rows]
+                items = [_decode_task(dict(row)) for row in rows]
+                for item in items:
+                    payload = item["payload"]
+                    meme = conn.execute(
+                        "SELECT term, definition FROM memes WHERE id=?", (payload.get("meme_id"),)
+                    ).fetchone()
+                    if meme and status == "pending":
+                        payload["term"] = meme["term"]
+                        if item["kind"] == "draft":
+                            payload["incoming"] = {**payload.get("incoming", {}), **dict(meme)}
+                        else:
+                            payload["existing_definition"] = meme["definition"]
+                return items
 
         return await self._read(run)
 
     async def resolve_review(self, review_id: int, action: str) -> bool:
+        if action not in ("approve", "reject", "accepted"):
+            return False
+
         def run() -> bool:
             with self._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if action == "approve":
+                    row = conn.execute(
+                        "SELECT * FROM review_queue WHERE id=? AND status='pending'", (review_id,)
+                    ).fetchone()
+                    if not row:
+                        return False
+                    payload = _decode_task(dict(row))["payload"]
+                    meme_id = payload.get("meme_id")
+                    meme = conn.execute("SELECT * FROM memes WHERE id=?", (meme_id,)).fetchone()
+                    if not meme:
+                        return False
+                    elif row["kind"] == "draft":
+                        if meme["status"] != "draft":
+                            return False
+                        conn.execute(
+                            "UPDATE memes SET status='published', sync_state='pending', updated_at=? WHERE id=?",
+                            (utcnow(), meme_id),
+                        )
+                    else:
+                        incoming = payload.get("incoming") or payload.get("candidate") or payload
+                        if not isinstance(incoming, dict) or not clean_text(incoming.get("definition", "")):
+                            return False
+                        conn.execute(
+                            "UPDATE memes SET definition=?, usage=?, confidence=?, aliases=?, tags=?, "
+                            "sync_state='pending', updated_at=? WHERE id=?",
+                            (
+                                clean_text(incoming["definition"]),
+                                clean_text(incoming.get("usage", "")) or meme["usage"],
+                                incoming.get("confidence", meme["confidence"]),
+                                _dumps(_merge_ci(_json_list(meme["aliases"]), _json_list(incoming.get("aliases")))),
+                                _dumps(_merge_ci(_json_list(meme["tags"]), _json_list(incoming.get("tags")))),
+                                utcnow(), meme_id,
+                            ),
+                        )
                 cursor = conn.execute(
                     "UPDATE review_queue SET status=?, resolved_at=? WHERE id=? AND status='pending'",
                     (action, utcnow(), review_id),

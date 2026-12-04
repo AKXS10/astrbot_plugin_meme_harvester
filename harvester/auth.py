@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import time
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,7 @@ class AuthManager:
         self._lock = asyncio.Lock()
         self._pending_key = ""
         self._pending_at = 0.0
+        self._pending_client: BiliClient | None = None
         self._last_verify = 0.0
         self._verify_ttl = 20.0
         self.account: dict[str, Any] | None = None
@@ -146,6 +148,8 @@ class AuthManager:
     async def restore(self) -> dict[str, Any] | None:
         """启动时恢复最近一次有效登录。"""
         async with self._lock:
+            if self.account is not None:
+                return self._public_account()
             row = await self.storage.latest_account()
             if not row:
                 self.state = "none"
@@ -155,13 +159,13 @@ class AuthManager:
                 await self.storage.update_account_status(int(row.get("mid") or 0), "expired")
                 self.state = "expired"
                 return None
-            self.client.update_cookies(cookies)
+            self.client.cookies = cookies
             self.account = row
             self.state = "unknown"
             return self._public_account()
 
     async def status(self, *, verify: bool = False) -> dict[str, Any]:
-        if self.account is None and self.state in ("unknown", "none"):
+        if self.account is None and self.state == "unknown":
             await self.restore()
         # 重启后 Cookie 已恢复但尚未校验：自动打一次 nav，避免 UI 一直显示「未登录」
         if (
@@ -172,6 +176,9 @@ class AuthManager:
             return await self.refresh()
         if verify and self.account is not None:
             return await self.refresh()
+        return self._status_snapshot()
+
+    def _status_snapshot(self) -> dict[str, Any]:
         acct = self._public_account() or {}
         masked = self.describe_cookies()
         return {
@@ -188,10 +195,15 @@ class AuthManager:
 
     async def refresh(self) -> dict[str, Any]:
         """调用 nav 校验登录态；-101/-352 时标记失效。"""
+        async with self._lock:
+            await self._refresh()
+            return self._status_snapshot()
+
+    async def _refresh(self) -> None:
         self._last_verify = time.monotonic()
         if not self.client.cookies:
             self.state = "none"
-            return await self.status()
+            return
         try:
             nav = await self.client.get_nav()
         except BiliError as exc:
@@ -203,7 +215,7 @@ class AuthManager:
                 self.state = "unknown"
                 if self.logger:
                     self.logger.warning("nav 校验失败（%s），登录态暂时未知：%s", exc.code.value, exc)
-            return await self.status()
+            return
         if not nav:
             # 空响应（风控 HTML 页被折成 {}、网关占位响应等）无法判定登录态：
             # 保持 unknown 且绝不落库，否则 latest_account() 只认 ok，
@@ -211,12 +223,12 @@ class AuthManager:
             self.state = "unknown"
             if self.logger:
                 self.logger.warning("nav 返回空响应，无法判定登录态，保持 unknown 且不改动已保存账号")
-            return await self.status()
+            return
         if not nav.get("isLogin"):
             self.state = "expired"
             if self.account:
                 await self.storage.update_account_status(int(self.account.get("mid") or 0), "expired")
-            return await self.status()
+            return
         mid = int(nav.get("mid") or 0)
         uname = str(nav.get("uname") or "")
         if mid:
@@ -225,30 +237,44 @@ class AuthManager:
             else:
                 self.account["uname"] = uname or self.account.get("uname", "")
         self.state = "ok"
-        return await self.status()
 
     # ------------------------------------------------------------ 扫码
 
+    def _clear_pending_qr(self) -> None:
+        self._pending_key = ""
+        self._pending_at = 0.0
+        self._pending_client = None
+
     async def start_qr(self) -> dict[str, Any]:
-        data = await self.client.qr_generate()
-        if not data.get("url") or not data.get("qrcode_key"):
-            raise AuthError(ErrorCode.INTERNAL, "无法获取登录二维码")
-        self._pending_key = str(data["qrcode_key"])
-        self._pending_at = time.monotonic()
-        return {
-            "url": data["url"],
-            "qrcode_key": self._pending_key,
-            "expires_in": QR_TTL_SECONDS,
-        }
+        async with self._lock:
+            candidate = self._candidate_client({})
+            data = await candidate.qr_generate()
+            if not data.get("url") or not data.get("qrcode_key"):
+                raise AuthError(ErrorCode.INTERNAL, "无法获取登录二维码")
+            self._pending_key = str(data["qrcode_key"])
+            self._pending_at = time.monotonic()
+            self._pending_client = candidate
+            return {
+                "url": data["url"],
+                "qrcode_key": self._pending_key,
+                "expires_in": QR_TTL_SECONDS,
+            }
 
     async def poll_qr(self, qrcode_key: str = "") -> dict[str, Any]:
+        async with self._lock:
+            return await self._poll_qr(qrcode_key)
+
+    async def _poll_qr(self, qrcode_key: str) -> dict[str, Any]:
         key = qrcode_key or self._pending_key
         if not key:
             raise AuthError(ErrorCode.LOGIN_REQUIRED, "请先获取二维码")
-        if self._pending_at and time.monotonic() - self._pending_at > QR_TTL_SECONDS + 60:
-            self._pending_key = ""
+        candidate = self._pending_client
+        if key != self._pending_key or candidate is None:
             return {"status": "expired", "message": "二维码已过期，请刷新"}
-        data = await self.client.qr_poll(key)
+        if self._pending_at and time.monotonic() - self._pending_at > QR_TTL_SECONDS + 60:
+            self._clear_pending_qr()
+            return {"status": "expired", "message": "二维码已过期，请刷新"}
+        data = await candidate.qr_poll(key)
         try:
             code = int(data.get("code"))
         except (TypeError, ValueError):
@@ -258,15 +284,15 @@ class AuthManager:
             # 保持等待让前端继续轮询。
             return {"status": "waiting", "message": data.get("message") or "等待扫码"}
         if code == QR_SUCCESS:
-            account = await self._finalize("qrcode")
-            self._pending_key = ""
+            account = await self._finalize("qrcode", candidate)
+            self._clear_pending_qr()
             return {"status": "ok", "message": "登录成功", "account": account}
         if code == QR_SCANNED:
             return {"status": "scanned", "message": "已扫码，请在手机上确认"}
         if code == QR_WAITING:
             return {"status": "waiting", "message": "等待扫码"}
         if code == QR_EXPIRED:
-            self._pending_key = ""
+            self._clear_pending_qr()
             return {"status": "expired", "message": "二维码已过期，请刷新"}
         return {"status": "error", "message": data.get("message") or f"登录失败（{code}）"}
 
@@ -281,21 +307,31 @@ class AuthManager:
             raise AuthError(ErrorCode.BAD_URL, "Cookie 格式无法解析，请粘贴完整 Cookie 字符串")
         if "SESSDATA" not in cookies:
             raise AuthError(ErrorCode.LOGIN_REQUIRED, "Cookie 里缺少 SESSDATA，请从已登录的浏览器复制完整 Cookie")
-        self.client.update_cookies(cookies)
-        account = await self._finalize("cookie")
+        async with self._lock:
+            account = await self._finalize("cookie", self._candidate_client(cookies))
+            self._clear_pending_qr()
         return {"status": "ok", "message": "Cookie 已保存", "account": account}
 
-    async def _finalize(self, source: str) -> dict[str, Any]:
-        nav = await self.client.get_nav()
+    def _candidate_client(self, cookies: dict[str, str]) -> BiliClient:
+        # 验证请求共用传输层，但响应只更新候选会话。
+        candidate = copy(self.client)
+        candidate.cookies = cookies
+        candidate._blocked_until = self.client._blocked_until.copy()
+        candidate.stats = self.client.stats.copy()
+        return candidate
+
+    async def _finalize(self, source: str, client: BiliClient) -> dict[str, Any]:
+        nav = await client.get_nav()
         if not nav.get("isLogin"):
             raise AuthError(ErrorCode.LOGIN_REQUIRED, "登录态无效，请重新扫码")
         mid = int(nav.get("mid") or 0)
         uname = str(nav.get("uname") or "")
         if not mid:
             raise AuthError(ErrorCode.LOGIN_REQUIRED, "登录态缺少 UID，请重新扫码")
-        cookies = self.client.export_cookies()
+        cookies = client.export_cookies()
         token = self.encrypt_cookies(cookies)
         await self.storage.save_account(mid=mid, uname=uname, cookies_enc=token, source=source)
+        self.client.cookies = cookies
         self.account = {
             "mid": mid,
             "uname": uname,
@@ -314,11 +350,13 @@ class AuthManager:
         return self._public_account() or {}
 
     async def logout(self) -> None:
-        if self.account:
-            await self.storage.delete_account(int(self.account.get("mid") or 0))
-        self.account = None
-        self.client.cookies.clear()
-        self.state = "none"
+        async with self._lock:
+            mid = int(self.account.get("mid") or 0) if self.account else None
+            await self.storage.clear_account_sessions(mid)
+            self.account = None
+            self.client.cookies = {}
+            self._clear_pending_qr()
+            self.state = "none"
 
     def describe_cookies(self) -> dict[str, str]:
         return mask_cookie(self.client.cookies)

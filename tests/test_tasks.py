@@ -62,6 +62,14 @@ class TaskQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["payload"]["result"]["memes_created"], 2)
         self.assertEqual(self.pipeline.calls[0], ("video", "BV1xx411c7mD", 2, False))
 
+    async def test_page_specific_task_targets_base_video(self) -> None:
+        task_id = await self.queue.submit(
+            "video", "BV1xx411c7mD_p3", {"bvid": "BV1xx411c7mD", "page": 3}
+        )
+        snapshot = await self.queue.wait(task_id)
+        self.assertEqual(snapshot["status"], "done")
+        self.assertEqual(self.pipeline.calls[0], ("video", "BV1xx411c7mD", 3, False))
+
     async def test_failure_marks_failed(self) -> None:
         self.pipeline.error = BiliError(ErrorCode.NO_SUBTITLE)
         task_id = await self.queue.submit("video", "BV1xx411c7mD")
@@ -103,6 +111,32 @@ class TaskQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.queue.cancel(task_id))
         snapshot = await self.queue.wait(task_id, timeout=2)
         self.assertEqual(snapshot["status"], "cancelled")
+
+    async def test_cancel_queued_task_persists_cancelled_status(self) -> None:
+        self.pipeline.delay = 1.0
+        first = await self.queue.submit("video", "BV1xx411c7mD")
+        for _ in range(40):
+            current = await self.storage.get_task(first)
+            if current and current["status"] == "running":
+                break
+            await asyncio.sleep(0.05)
+        second = await self.queue.submit("video", "BV1xx411c7mE")
+        self.assertEqual((await self.storage.get_task(second))["status"], "queued")
+        self.assertTrue(self.queue.cancel(second))
+        snapshot = await self.queue.wait(second, timeout=2)
+        self.assertEqual(snapshot["status"], "cancelled")
+
+    async def test_duplicate_submit_keeps_old_task_when_clear_fails(self) -> None:
+        prior = await self.storage.create_task("video", "BV1xx411c7mD", {})
+
+        async def cannot_clear(task_id: str) -> bool:
+            return False
+
+        self.queue.clear = cannot_clear  # type: ignore[method-assign]
+        returned = await self.queue.submit("video", "BV1xx411c7mD")
+        self.assertEqual(returned, prior)
+        records = await self.storage.find_tasks_by_target("BV1xx411c7mD", kind="video")
+        self.assertEqual([row["id"] for row in records], [prior])
 
     async def test_progress_is_persisted(self) -> None:
         task_id = await self.queue.submit("video", "BV1xx411c7mD")

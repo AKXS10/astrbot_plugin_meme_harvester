@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from astrbot.api.star import Context, Star, register
 from .harvester import __version__
 from .harvester.api import WebApi
 from .harvester.auth import AuthManager
-from .harvester.bili.client import BiliClient, BiliError
+from .harvester.bili.client import BiliClient
 from .harvester.bili.http import AiohttpTransport
 from .harvester.bili.urls import parse_target
 from .harvester.config import Settings
@@ -23,7 +24,7 @@ from .harvester.extractor import MemeExtractor
 from .harvester.llm import LLMService
 from .harvester.memewiki import MemewikiAdapter
 from .harvester.pipeline import VideoPipeline, VideoResult
-from .harvester.search import MemeSearch
+from .harvester.search import MemeSearch, scope_for_event
 from .harvester.sources.asr import Transcriber
 from .harvester.sources.classify import classify_url
 from .harvester.sources.media import MediaResolver
@@ -95,7 +96,10 @@ class MemeHarvesterPlugin(Star):
             logger=logger,
         )
         self.auth = AuthManager(self.storage, self.client, self.data_dir, logger=logger)
-        self.memewiki = MemewikiAdapter(context, self.storage, self.data_dir, logger=logger)
+        self.memewiki = MemewikiAdapter(
+            context, self.storage, self.data_dir, logger=logger,
+            settings_getter=self._get_settings,
+        )
         self.search = MemeSearch(self.storage, self._get_settings)
         self.web_api = WebApi(self)
 
@@ -125,6 +129,7 @@ class MemeHarvesterPlugin(Star):
             await self.auth.restore()
             await self.queue.start()
             await self._cleanup_temp()
+            await self._cleanup_raw()
             self._temp_task = asyncio.create_task(self._temp_loop())
             self._ready = True
             logger.info("[meme_harvester] 初始化完成，数据目录 %s", self.data_dir)
@@ -177,11 +182,20 @@ class MemeHarvesterPlugin(Star):
             logger.exception("[meme_harvester] 清理字幕临时文件失败")
             return 0
 
+    async def _cleanup_raw(self) -> int:
+        days = int(getattr(self._settings, "raw_retention_days", 30))
+        try:
+            return await self.storage.purge_raw_transcripts(days)
+        except Exception:  # noqa: BLE001
+            logger.exception("[meme_harvester] 清理数据库原始字幕失败")
+            return 0
+
     async def _temp_loop(self) -> None:
         while True:
             try:
                 await asyncio.sleep(6 * 3600)
                 await self._cleanup_temp()
+                await self._cleanup_raw()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -209,13 +223,7 @@ class MemeHarvesterPlugin(Star):
         text = (req.prompt or getattr(event, "message_str", "") or "").strip()
         if not text:
             return
-        scope = ""
-        try:
-            group_id = event.get_group_id()
-            if group_id:
-                scope = f"group:{group_id}"
-        except Exception:  # noqa: BLE001
-            scope = ""
+        scope = scope_for_event(event)
         try:
             block = await self.search.build_injection(
                 text, scope=scope, max_chars=int(self._settings.inject_max_chars)
@@ -241,22 +249,48 @@ class MemeHarvesterPlugin(Star):
         if route.kind == "unsupported":
             yield event.plain_result(route.reason or "无法识别的链接。")
             return
-        if route.kind in ("season", "series"):
+        if route.kind == "bilibili" and parse_target(raw).kind in ("season", "series"):
             yield event.plain_result("这是合集/系列链接，请到插件 WebUI 的「合集解析」页提交。")
             return
-        yield event.plain_result("开始解析，视频或页面较长时需要几十秒到几分钟…")
         try:
             await self.ensure_started()
-            result = await self.pipeline.process_url(raw)
-        except BiliError as exc:
-            hint = ERROR_MESSAGES.get(exc.code, "")
-            yield event.plain_result(f"解析失败：{hint or exc}")
-            return
+            task_id = await self.queue.submit("url", route.url, {"url": route.url})
         except Exception as exc:  # noqa: BLE001
-            logger.exception("[meme_harvester] 解析失败")
-            yield event.plain_result(f"解析失败：{exc}")
+            logger.exception("[meme_harvester] 提交解析任务失败")
+            yield event.plain_result(f"提交解析任务失败：{exc}")
             return
-        yield event.plain_result(self._format_result(result))
+        yield event.plain_result(f"已加入解析队列（任务 {task_id}），可在 WebUI 查看进度。")
+        snapshot = await self.queue.wait(task_id, timeout=60)
+        if not snapshot:
+            return
+        status = snapshot.get("status")
+        if status == "done":
+            data = (snapshot.get("payload") or {}).get("result") or {}
+            if isinstance(data, dict) and "status" in data:
+                yield event.plain_result(self._format_result(VideoResult(**data)))
+        elif status == "failed":
+            detail = (snapshot.get("payload") or {}).get("result") or {}
+            yield event.plain_result(f"解析失败：{detail.get('message') or snapshot.get('last_error') or '未知错误'}")
+        elif status == "cancelled":
+            yield event.plain_result("解析任务已取消。")
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    async def auto_parse_link(self, event: AstrMessageEvent):
+        """开启自动解析时，每条群消息最多提交一个 B 站视频链接。"""
+        await self.ensure_started()
+        if not self._settings.auto_parse_on_link:
+            return
+        message = (event.message_str or "").strip()
+        if message.startswith(("/", "／")):
+            return
+        for match in re.finditer(r"https?://[^\s<>\"'，。！？]+", message, re.IGNORECASE):
+            raw = match.group(0).rstrip(".,;:!?)]}、")
+            target = parse_target(raw)
+            if target.kind not in ("video", "short"):
+                continue
+            task_id = await self.queue.submit("url", target.raw, {"url": target.raw})
+            yield event.plain_result(f"B 站链接已加入解析队列（任务 {task_id}）。")
+            return
 
     @filter.command("梗查")
     async def cmd_lookup(self, event: AstrMessageEvent, term: str = "") -> None:
@@ -266,7 +300,7 @@ class MemeHarvesterPlugin(Star):
             yield event.plain_result("用法：/梗查 <梗名称>")
             return
         await self.ensure_started()
-        text = await self.search.describe(keyword)
+        text = await self.search.describe(keyword, scope=scope_for_event(event))
         yield event.plain_result(text)
 
     @filter.command("梗库")
@@ -289,6 +323,9 @@ class MemeHarvesterPlugin(Star):
             yield event.plain_result(f"同步失败：{exc}")
             return
         mode = getattr(result, "mode", "")
+        if mode == "disabled":
+            yield event.plain_result("梗百科同步已关闭，可在设置中开启。")
+            return
         if mode == "unavailable":
             yield event.plain_result("未检测到「梗百科」插件，已跳过。可在 WebUI 导出 JSONL 手动导入。")
             return
@@ -310,8 +347,9 @@ class MemeHarvesterPlugin(Star):
                 hint = ""
             return f"解析失败：{hint or result.error}"
         label = result.bvid or result.video_key
+        heading = "部分解析完成（可重试）" if result.status == "partial" else "解析完成"
         lines = [
-            f"《{result.title or label}》解析完成",
+            f"《{result.title or label}》{heading}",
             f"来源：{result.platform or 'bilibili'}｜文本轨：{result.track_lan or '-'}（{result.provider}）"
             f"｜分块 {result.chunks}",
             f"抽取 {result.memes_total} 条，新增 {result.memes_created} 条，"

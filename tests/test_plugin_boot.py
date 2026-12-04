@@ -3,25 +3,59 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import logging
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-try:
+def _astrbot_stubs() -> dict[str, ModuleType]:
+    astrbot = ModuleType("astrbot")
+    astrbot.__path__ = []
+    api = ModuleType("astrbot.api")
+    api.__path__ = []
+    api.logger = logging.getLogger("test_meme_harvester")
+    event = ModuleType("astrbot.api.event")
+    event.AstrMessageEvent = type("AstrMessageEvent", (), {})
+    identity = lambda fn: fn
+    event.filter = SimpleNamespace(
+        command=lambda name: identity,
+        on_llm_request=lambda: identity,
+        event_message_type=lambda kind: identity,
+        EventMessageType=SimpleNamespace(GROUP_MESSAGE="group"),
+    )
+    provider = ModuleType("astrbot.api.provider")
+    provider.ProviderRequest = type("ProviderRequest", (), {})
+    star = ModuleType("astrbot.api.star")
+    star.Context = type("Context", (), {})
+    star.Star = type("Star", (), {"__init__": lambda self, context: None})
+    star.register = lambda *args: identity
+    web = ModuleType("astrbot.api.web")
+    web.request = None
+    web.json_response = lambda data, status_code=200: SimpleNamespace(
+        body=json.dumps(data), status_code=status_code
+    )
+    web.file_response = lambda path, filename, content_type: SimpleNamespace(
+        headers={"content-disposition": filename}
+    )
+    return {module.__name__: module for module in (astrbot, api, event, provider, star, web)}
+
+
+if importlib.util.find_spec("astrbot") is None:
+    with patch.dict(sys.modules, _astrbot_stubs()):
+        import astrbot_plugin_meme_harvester.main as plugin_main  # noqa: E402
+        from astrbot_plugin_meme_harvester.harvester import api as api_module  # noqa: E402
+else:
     import astrbot_plugin_meme_harvester.main as plugin_main  # noqa: E402
     from astrbot_plugin_meme_harvester.harvester import api as api_module  # noqa: E402
-
-    HAS_ASTRBOT = True
-except Exception:  # pragma: no cover - 纯 CI 环境没有 AstrBot
-    plugin_main = None  # type: ignore[assignment]
-    api_module = None  # type: ignore[assignment]
-    HAS_ASTRBOT = False
 
 from tests.test_api import FakeRequest, body  # noqa: E402
 
@@ -54,7 +88,6 @@ class StubContext:
         return {}
 
 
-@unittest.skipUnless(HAS_ASTRBOT, "需要 AstrBot 运行环境")
 class PluginBootTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -91,6 +124,15 @@ class PluginBootTests(unittest.TestCase):
         stats = self.run_async(scenario())
         self.assertEqual(stats["memes"], 0)
         self.run_async(self.plugin.terminate())
+
+    def test_startup_purges_expired_raw_transcripts(self) -> None:
+        async def scenario():
+            with patch.object(self.plugin.storage, "purge_raw_transcripts", new_callable=AsyncMock) as purge:
+                await self.plugin.ensure_started()
+                purge.assert_awaited_once_with(30)
+                await self.plugin.terminate()
+
+        self.run_async(scenario())
 
     def test_status_endpoint_after_boot(self) -> None:
         async def scenario():
@@ -145,6 +187,70 @@ class PluginBootTests(unittest.TestCase):
         self.assertIn("【本群黑话与梗库参考】", prompt)
         self.assertIn("典", prompt)
         self.run_async(self.plugin.terminate())
+
+    def test_parse_command_uses_queue(self) -> None:
+        class Event:
+            def plain_result(self, text):
+                return text
+
+        async def scenario():
+            with patch.object(self.plugin, "ensure_started", new_callable=AsyncMock), \
+                    patch.object(self.plugin.queue, "submit", new_callable=AsyncMock) as submit, \
+                    patch.object(self.plugin.queue, "wait", new_callable=AsyncMock) as wait:
+                submit.return_value = "task-1"
+                wait.return_value = {"status": "running", "payload": {}}
+                messages = [message async for message in self.plugin.cmd_parse(
+                    Event(), "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+                )]
+                submit.assert_awaited_once()
+                self.assertEqual(submit.call_args.args[0], "url")
+                self.assertIn("task-1", " ".join(messages))
+
+        self.run_async(scenario())
+
+    def test_auto_parse_only_when_enabled_for_group_bili_links(self) -> None:
+        class Event:
+            message_str = "看看 https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+
+            def plain_result(self, text):
+                return text
+
+        async def scenario():
+            with patch.object(self.plugin, "ensure_started", new_callable=AsyncMock), \
+                    patch.object(self.plugin.queue, "submit", new_callable=AsyncMock) as submit:
+                submit.return_value = "task-2"
+                self.assertEqual([m async for m in self.plugin.auto_parse_link(Event())], [])
+                self.plugin._settings.auto_parse_on_link = True
+                messages = [m async for m in self.plugin.auto_parse_link(Event())]
+                submit.assert_awaited_once()
+                self.assertEqual(submit.call_args.args[0], "url")
+                self.assertIn("task-2", messages[0])
+                Event.message_str = "/梗解析 https://www.bilibili.com/video/BV1xx411c7mD"
+                self.assertEqual([m async for m in self.plugin.auto_parse_link(Event())], [])
+                self.assertEqual(submit.await_count, 1)
+                Event.message_str = "看看 https://example.com/article"
+                self.assertEqual([m async for m in self.plugin.auto_parse_link(Event())], [])
+                self.assertEqual(submit.await_count, 1)
+
+        self.run_async(scenario())
+
+    def test_parse_command_reports_partial_result(self) -> None:
+        class Event:
+            def plain_result(self, text):
+                return text
+
+        async def scenario():
+            with patch.object(self.plugin, "ensure_started", new_callable=AsyncMock), \
+                    patch.object(self.plugin.queue, "submit", new_callable=AsyncMock) as submit, \
+                    patch.object(self.plugin.queue, "wait", new_callable=AsyncMock) as wait:
+                submit.return_value = "task-3"
+                wait.return_value = {"status": "done", "payload": {"result": {
+                    "status": "partial", "title": "测试视频", "video_key": "BV1xx411c7mD"
+                }}}
+                messages = [m async for m in self.plugin.cmd_parse(Event(), "BV1xx411c7mD")]
+                self.assertIn("部分解析", messages[-1])
+
+        self.run_async(scenario())
 
 
 if __name__ == "__main__":

@@ -42,6 +42,32 @@ def make_client(handler, **kwargs) -> tuple[BiliClient, FakeTransport]:
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_link_request_excludes_login_cookie(self) -> None:
+        url = "https://b23.tv/abcdEF"
+        final_url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        client, transport = make_client(
+            lambda url, params, headers: HttpResponse(200, "", url=final_url),
+            cookies={"SESSDATA": "test-session"},
+        )
+        self.assertEqual(await client.resolve_short_link(url), final_url)
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(transport.calls[0]["url"], url)
+        self.assertNotIn("Cookie", transport.calls[0]["headers"])
+        self.assertEqual(client.export_cookies(), {"SESSDATA": "test-session"})
+
+    async def test_invalid_short_link_does_not_call_transport(self) -> None:
+        client, transport = make_client(lambda url, params, headers: HttpResponse(200, ""))
+        for url in (
+            "https://user@b23.tv/abcdEF",
+            "https://example.invalid/abcdEF",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(BiliError) as ctx:
+                    await client.resolve_short_link(url)
+                self.assertEqual(ctx.exception.code, ErrorCode.BAD_URL)
+        self.assertEqual(transport.calls, [])
+
     async def test_video_info_parsed(self) -> None:
         client, _ = make_client(lambda url, params, headers: VIEW)
         info = await client.get_video_info(bvid="BV1xx411c7mD")
@@ -145,6 +171,40 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await client.fetch_subtitle("https://aisubtitle.hdslb.com/x.json?auth_key=1")
         self.assertEqual(ctx.exception.code, ErrorCode.SUBTITLE_EXPIRED)
 
+    async def test_audio_download_excludes_login_cookie(self) -> None:
+        class AudioTransport:
+            headers: dict[str, str]
+
+            async def get_bytes(self, url, *, headers, max_bytes):
+                self.headers = headers
+                return b"audio", HttpResponse(200, "", url=url)
+
+        transport = AudioTransport()
+        client = BiliClient(transport, cookies={"SESSDATA": "test-session"})
+        self.assertEqual(await client.download("https://audio.example.invalid/track.m4s"), b"audio")
+        self.assertNotIn("Cookie", transport.headers)
+        self.assertEqual(transport.headers["Referer"], "https://www.bilibili.com")
+
+    async def test_subtitle_download_excludes_login_cookie(self) -> None:
+        client, transport = make_client(
+            lambda url, params, headers: {"body": []},
+            cookies={"SESSDATA": "test-session"},
+        )
+        url = "https://aisubtitle.hdslb.com/subtitle.json?auth_key=test-key"
+        self.assertEqual(await client.fetch_subtitle(url), {"body": []})
+        self.assertEqual(transport.calls[0]["url"], url)
+        self.assertNotIn("Cookie", transport.calls[0]["headers"])
+
+    async def test_subtitle_download_does_not_merge_response_cookies(self) -> None:
+        client, _ = make_client(
+            lambda url, params, headers: HttpResponse(
+                200, '{"body": []}', set_cookies=["SESSDATA=foreign", "foreign=value"]
+            ),
+            cookies={"SESSDATA": "test-session"},
+        )
+        await client.fetch_subtitle("https://aisubtitle.hdslb.com/subtitle.json")
+        self.assertEqual(client.export_cookies(), {"SESSDATA": "test-session"})
+
     async def test_nav_merges_set_cookie(self) -> None:
         response = HttpResponse(
             200,
@@ -152,12 +212,25 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             url="https://api.bilibili.com/x/web-interface/nav",
             set_cookies=["buvid3=abc123; Path=/; Domain=bilibili.com"],
         )
-        client, _ = make_client(lambda url, params, headers: response, cookies={"SESSDATA": "s"})
+        client, transport = make_client(lambda url, params, headers: response, cookies={"SESSDATA": "s"})
         nav = await client.get_nav()
         self.assertTrue(nav["isLogin"])
+        self.assertEqual(transport.calls[0]["headers"]["Cookie"], "SESSDATA=s")
         self.assertEqual(client.cookies["buvid3"], "abc123")
         self.assertEqual(client.cookies["SESSDATA"], "s")
         self.assertTrue(client._wbi_img.startswith("7cd084"))
+
+    async def test_api_response_cookies_stay_with_the_account_that_sent_the_request(self) -> None:
+        def handler(url, params, headers):
+            self.assertEqual(headers["Cookie"], "SESSDATA=before-switch")
+            client.cookies = {"SESSDATA": "after-switch"}
+            return HttpResponse(200, '{"code": 0, "data": {}}', set_cookies=["SESSDATA=refreshed"])
+
+        client, _ = make_client(handler, cookies={"SESSDATA": "before-switch"})
+        previous_cookies = client.cookies
+        await client.get_nav()
+        self.assertEqual(client.export_cookies(), {"SESSDATA": "after-switch"})
+        self.assertEqual(previous_cookies, {"SESSDATA": "refreshed"})
 
     async def test_season_archives(self) -> None:
         payload = api_ok(

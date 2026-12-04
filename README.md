@@ -3,13 +3,13 @@
 从视频字幕与网页正文中自动抽取网络梗与黑话，沉淀成本地词条库，供 AstrBot 在聊天时检索、注入提示词，
 并可一键同步到 [梗百科（astrbot_plugin_memewiki）](https://github.com/PurLango/astrbot_plugin_memewiki)。
 
-支持 B 站（字幕链路完整）以及 yt-dlp 能解析的其它视频平台（有字幕用字幕，没字幕可本地 Whisper 转写），
-也支持萌娘百科 / MediaWiki / 普通网页的正文抓取。只收录「词条 + 释义 + 出处」，不保存全文字幕。
+支持 B 站（字幕链路完整）以及常见视频平台的 HTTPS 链接（经 yt-dlp 解析；有字幕用字幕，没字幕可本地 Whisper 转写），
+也支持萌娘百科 / MediaWiki / 普通网页的正文抓取。词条与出处长期入库；原始字幕和网页正文会暂存并按配置期限清理。
 
 ## 功能
 
 - **单条解析**：粘贴 B 站视频链接 / BV 号，自动抓取 CC 字幕或 AI 字幕；没有字幕且已安装 `faster-whisper` 时下载音频本地转写，交给 LLM 结构化抽取梗。
-- **多平台视频**：YouTube、抖音、TikTok、X、Vimeo、优酷、腾讯视频等交给 yt-dlp；优先平台字幕，没有字幕且已安装
+- **多平台视频**：YouTube、抖音、TikTok、X、Vimeo、优酷、腾讯视频等已知平台交给 yt-dlp；优先平台字幕，没有字幕且已安装
   `faster-whisper` 时下载音频在本地转写（临时文件在任务结束后清理，可配置保留）。
 - **网页抓取**：萌娘百科 / 维基百科走 MediaWiki API，其它站点提取正文；正文转成无时间轴分段后走同一套抽取流程。
 - **合集批量解析**：B 站合集（season）、系列（series）链接自动分页、串行入库，带限速与风控熔断；支持新式
@@ -18,7 +18,7 @@
 - **字幕兜底**：B 站 CC/AI 字幕都取不到、或字幕时间轴与视频明显不符时，自动下载音频走本地转写，避免「没有字幕就失败」。
 - **来源分类**：词条库按来源归类——B 站显示 BV 号，其它站点显示「作者｜标题」，可按来源筛选。
 - **任务管理**：任务列表可清除任意记录；同一链接再次提交时先清除旧进度再重新排队，不会堆叠重复任务。
-- **字幕存档**：解析出的字幕文本保存在插件 `temp/` 目录，默认保留 3 天，可配置由后台定时清理。
+- **原文保留**：解析出的文本会存入数据库（默认 30 天）及插件 `temp/` 目录（默认 3 天）；启动时及每 6 小时清理过期内容。
 - **只增不改**：同名词条不覆盖，释义冲突进「审核队列」人工裁决；重复别名与标签自动并集。
 - **反幻觉**：每条梗必须能在来源文本里逐字定位到引用句，定位失败的候选直接丢弃。
 - **群黑话**：按 `group:<群号>` / `private:<QQ号>` 作用域维护自定义黑话，优先于公共梗库命中。
@@ -128,6 +128,7 @@ git clone https://github.com/AKXS10/astrbot_plugin_meme_harvester.git
 - 名称超过 16 字或释义为空的候选标记为 `skipped`，不写入。
 - 梗百科未安装 / 版本不兼容时自动降级为「导出 JSONL」，可在其管理页手动导入。
 - 群黑话只存在于本插件，不会写入梗百科。
+- 如果同时使用梗百科的聊天预查注入，可关闭本插件的 `inject_enabled`，避免同一词条重复进入一轮回复；采集、同步和 `/梗查` 不受影响。未同步词条仍可通过 `/梗查` 查询，但普通聊天不再自动注入它们。
 
 ## 配置项
 
@@ -141,12 +142,12 @@ git clone https://github.com/AKXS10/astrbot_plugin_meme_harvester.git
 | `request_interval` | `1.0` | B 站请求最小间隔（秒），建议 ≥1 |
 | `collection_page_size` / `max_collection_items` | `30` / `500` | 合集翻页与单次上限 |
 | `queue_concurrency` | `1` | 后台任务并发（1–4） |
-| `raw_retention_days` | `30` | 原始字幕保留天数，到期清空正文 |
+| `raw_retention_days` | `30` | 数据库原文保留天数；启动时及每 6 小时清理，0 为不清理 |
 | `temp_retention_days` | `3` | 字幕临时文件保留天数（1–90），后台每 6 小时清理一次 |
 | `review_required` | `true` | 新词条先入草稿/审核 |
 | `memewiki_enabled` / `memewiki_min_confidence` | `true` / `0.6` | 同步开关与最低置信度 |
 | `inject_enabled` / `inject_max_chars` | `true` / `600` | 聊天注入开关与预算 |
-| `auto_parse_on_link` | `false` | 群里直接发链接是否自动解析（默认关，防刷） |
+| `auto_parse_on_link` | `false` | 群消息中的 B 站视频链接是否自动入队（每条消息最多一个，默认关） |
 | `media_enabled` | `true` | 是否解析 yt-dlp 支持的其它平台（需自行安装 yt-dlp） |
 | `transcribe_enabled` | `true` | 无字幕时是否本地 Whisper 转写（需 faster-whisper） |
 | `whisper_model` / `whisper_device` / `whisper_compute_type` | `small` / `cpu` / `int8` | 转写模型与推理设备；CPU 建议 tiny/base/small |
@@ -158,7 +159,7 @@ git clone https://github.com/AKXS10/astrbot_plugin_meme_harvester.git
 | `keep_temp_files` | `false` | 任务结束后是否保留临时音频（排查用） |
 | `web_enabled` | `true` | 是否解析网页链接 |
 | `web_timeout` / `web_max_bytes` / `web_min_chars` | `20` / `2000000` / `200` | 网页抓取超时、响应上限、正文最少字数 |
-| `web_cookies` | `""` | 网页抓取 Cookie（可选，部分站点 403 时填写） |
+| `web_cookie_hosts` / `web_cookies` | `""` / `""` | 仅向明确列出的 HTTPS 主机发送网页 Cookie；主机名单留空时不发送 |
 | `max_source_chars` | `60000` | 单个文本源进入抽取前的最大字数 |
 
 ## 数据与隐私
@@ -166,8 +167,8 @@ git clone https://github.com/AKXS10/astrbot_plugin_meme_harvester.git
 - 数据目录：`<AstrBot>/data/plugin_data/astrbot_plugin_meme_harvester/`
   - `memes.db`：词条、视频、字幕分段、任务、审核、黑话、账号、日志（SQLite WAL）。
   - `secret.key`：Cookie 加密密钥（仅本机，勿提交到仓库）。
-- Cookie 使用 Fernet 加密后入库，接口只回显掩码，日志不打印明文。
-- 字幕原文默认 30 天后清空，只保留抽出的词条与引用片段。
+- B 站登录 Cookie 使用 Fernet 加密后入库，接口只回显掩码；网页抓取 Cookie 存在插件设置中，接口仅显示是否已配置，不回传内容。
+- 数据库中的原文默认 30 天后清空，`temp/` 中的副本默认 3 天后删除；清理会在启动时及每 6 小时运行。词条引用片段仍保留。
 - 删除词条 / 视频记录即同时删除其引用；卸载插件后删除数据目录即可彻底清除。
 - 请遵守 B 站用户协议与所在地区的法律法规，控制请求频率，不解析付费/充电专属内容。
 
@@ -182,21 +183,17 @@ git clone https://github.com/AKXS10/astrbot_plugin_meme_harvester.git
 - **字幕覆盖率**：科技、解说、访谈类视频覆盖率高；纯音乐、整活、无解说视频可能没有字幕，此时会明确提示 `NO_SUBTITLE`。
 - **风控**：触发 412 后全局熔断 30 分钟，任务会失败并记录 `RISK_CONTROL`，恢复后重试即可。
 - **长文本截断**：超过 `chunk_chars × max_chunks` 的文本只处理前 N 块，结果里会标注。
-- **网页抓取**：只取静态 HTML（不执行 JS），SPA 站点可能正文为空；内置 SSRF 防护，拒绝私网与回环地址。
+- **网页抓取**：只取静态 HTML（不执行 JS），SPA 站点可能正文为空；内置 SSRF 防护，拒绝私网与回环地址。yt-dlp 使用独立网络栈，仅接收已知平台的 HTTPS 链接；其内部跳转仍需在隔离网络中运行以获得同等级的出站限制。
 - **合集速度**：受 1 QPS 限速约束，约 100–200 条/小时。
 
 ## 开发与测试
 
 ```bash
-# 纯逻辑测试（无需 AstrBot）
-python -m unittest discover -s tests -t .
-
-# 完整测试（需要 AstrBot 运行环境，用于 api / 插件装配测试）
-export PYTHONPATH="<AstrBot>/backend/app:$PYTHONPATH"
+# 单元测试（无需 AstrBot；未安装 aiohttp 时跳过其连接器集成测试）
 python -m unittest discover -s tests -t .
 ```
 
-当前测试：**186 个用例**（存储、字幕协议、采集兜底、抽取校验、任务队列、梗百科适配、登录态、WebAPI、插件装配、
+测试覆盖存储、字幕协议、采集兜底、抽取校验、任务队列、梗百科适配、登录态、WebAPI、插件装配、
 VTT/SRT 解析、URL 分类、SSRF 防护、网页正文提取、MediaWiki API、yt-dlp 探测与转写回退、多平台流水线、回归用例）。
 
 目录结构：
